@@ -1,11 +1,13 @@
-"""Binary sensors for Thermann Smart: element heating, heater fault, high ambient pause."""
+"""Binary sensors for Thermann Smart: heating, fault, high ambient pause, anti-legionella, boost."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
+    BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
@@ -28,44 +30,78 @@ ANTI_LEGIONELLA_BIT = 0x08
 BOOST_BIT = 0x10
 
 
+@dataclass(frozen=True, kw_only=True)
+class FlagDescription(BinarySensorEntityDescription):
+    """On when `bit` is set in the /status bit field `field`."""
+
+    field: str
+    bit: int
+    # Also show the whole field as this attribute (for unexplained bits).
+    raw_attribute: str | None = None
+
+
+FLAG_SENSORS: tuple[FlagDescription, ...] = (
+    # The element is on right now (bit 0; 32 -> 33 seen while heating).
+    FlagDescription(
+        key="heating", field="WaterHeaterSts", bit=0x01,
+        device_class=BinarySensorDeviceClass.HEAT, raw_attribute="status_flags",
+    ),
+    # Paused because it's too hot around the heater; it resumes by itself as
+    # it cools, so don't force heating.
+    FlagDescription(
+        key="high_ambient_pause", field="NonVolatileErrors", bit=HIGH_AMBIENT_PAUSE_BIT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    # A sanitation cycle the heater runs on its own, heating high for a while;
+    # independent of the mode and of the heating sensor.
+    FlagDescription(
+        key="anti_legionella", field="WaterHeaterSts", bit=ANTI_LEGIONELLA_BIT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    FlagDescription(
+        key="boost", field="WaterHeaterSts", bit=BOOST_BIT,
+        device_class=BinarySensorDeviceClass.RUNNING,
+    ),
+)
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: ThermowattCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[BinarySensorEntity] = []
+    sensors: list[BinarySensorEntity] = []
     for serial in coordinator.devices:
-        entities += [
-            ThermannHeatingBinarySensor(coordinator, serial),
-            ThermannFaultBinarySensor(coordinator, serial),
-            ThermannHighAmbientPauseBinarySensor(coordinator, serial),
-            ThermannAntiLegionellaBinarySensor(coordinator, serial),
-            ThermannBoostBinarySensor(coordinator, serial),
-        ]
-    async_add_entities(entities)
+        sensors.extend(ThermannFlagSensor(coordinator, serial, desc) for desc in FLAG_SENSORS)
+        sensors.append(ThermannFaultBinarySensor(coordinator, serial))
+    async_add_entities(sensors)
 
 
-class ThermannHeatingBinarySensor(ThermannEntity, BinarySensorEntity):
-    """True while the heating element is actively on (WaterHeaterSts bit 0)."""
+class ThermannFlagSensor(ThermannEntity, BinarySensorEntity):
+    """One bit of a /status bit field (see FLAG_SENSORS)."""
 
-    _attr_translation_key = "heating"
-    _attr_device_class = BinarySensorDeviceClass.HEAT
+    entity_description: FlagDescription
 
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "heating")
+    def __init__(self, coordinator: ThermowattCoordinator, serial: str, description: FlagDescription) -> None:
+        super().__init__(coordinator, serial, description.key)
+        self.entity_description = description
+        self._attr_translation_key = description.key
+
+    def _field(self) -> int | None:
+        return as_int(self.status.get(self.entity_description.field))
 
     @property
     def is_on(self) -> bool | None:
-        sts = as_int(self.status.get("WaterHeaterSts"))
-        return bool(sts & 1) if sts is not None else None
+        flags = self._field()
+        return None if flags is None else bool(flags & self.entity_description.bit)
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        # Raw value kept visible: only bit 0 is understood so far.
-        return {"status_flags": as_int(self.status.get("WaterHeaterSts"))}
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        name = self.entity_description.raw_attribute
+        return {name: self._field()} if name else None
 
 
 class ThermannFaultBinarySensor(ThermannEntity, BinarySensorEntity):
-    """On when the heater reports any error code."""
+    """On when the heater reports an error code (except the high-ambient pause)."""
 
     _attr_translation_key = "fault"
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
@@ -74,73 +110,20 @@ class ThermannFaultBinarySensor(ThermannEntity, BinarySensorEntity):
     def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
         super().__init__(coordinator, serial, "fault")
 
-    def _codes(self) -> tuple[int | None, int | None]:
-        return (
-            as_int(self.status.get("VolatileErrors")),
-            as_int(self.status.get("NonVolatileErrors")),
-        )
+    def _error_codes(self) -> dict[str, int | None]:
+        return {
+            "volatile_errors": as_int(self.status.get("VolatileErrors")),
+            "non_volatile_errors": as_int(self.status.get("NonVolatileErrors")),
+        }
 
     @property
     def is_on(self) -> bool | None:
-        volatile, non_volatile = self._codes()
-        if volatile is None and non_volatile is None:
+        codes = self._error_codes()
+        if all(code is None for code in codes.values()):
             return None
-        # The high-ambient pause bit is reported by its own sensor instead.
-        return bool(volatile or ((non_volatile or 0) & ~HIGH_AMBIENT_PAUSE_BIT))
+        lasting = (codes["non_volatile_errors"] or 0) & ~HIGH_AMBIENT_PAUSE_BIT
+        return bool(codes["volatile_errors"] or lasting)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        volatile, non_volatile = self._codes()
-        return {"volatile_errors": volatile, "non_volatile_errors": non_volatile}
-
-
-class ThermannHighAmbientPauseBinarySensor(ThermannEntity, BinarySensorEntity):
-    """On while heating is paused because the ambient temperature is too high.
-
-    The heater resumes by itself as it cools down; don't force heating.
-    """
-
-    _attr_translation_key = "high_ambient_pause"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "high_ambient_pause")
-
-    @property
-    def is_on(self) -> bool | None:
-        non_volatile = as_int(self.status.get("NonVolatileErrors"))
-        return bool(non_volatile & HIGH_AMBIENT_PAUSE_BIT) if non_volatile is not None else None
-
-
-class ThermannAntiLegionellaBinarySensor(ThermannEntity, BinarySensorEntity):
-    """On during an anti-legionella cycle (WaterHeaterSts bit 0x08, inferred).
-
-    The heater runs these by itself, heating to a high temperature for a
-    while; mode and the heating sensor are independent of it.
-    """
-
-    _attr_translation_key = "anti_legionella"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "anti_legionella")
-
-    @property
-    def is_on(self) -> bool | None:
-        sts = as_int(self.status.get("WaterHeaterSts"))
-        return bool(sts & ANTI_LEGIONELLA_BIT) if sts is not None else None
-
-
-class ThermannBoostBinarySensor(ThermannEntity, BinarySensorEntity):
-    """On while boost is running (WaterHeaterSts bit 0x10, as the app reads it)."""
-
-    _attr_translation_key = "boost"
-    _attr_device_class = BinarySensorDeviceClass.RUNNING
-
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "boost")
-
-    @property
-    def is_on(self) -> bool | None:
-        sts = as_int(self.status.get("WaterHeaterSts"))
-        return bool(sts & BOOST_BIT) if sts is not None else None
+        return self._error_codes()

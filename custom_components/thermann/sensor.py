@@ -1,12 +1,16 @@
 """Sensor platform for Thermann Smart: temperatures, estimated energy, Wi-Fi signal."""
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.components.sensor import (
     RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
+    SensorEntityDescription,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -21,105 +25,95 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .api import REQUEST_KINDS
-
 from . import ThermowattCoordinator
+from .api import REQUEST_KINDS
 from .const import CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW, DOMAIN
 from .entity import ThermannEntity, as_float, as_int
+
+# WaterHeaterSts bit 0: the element is heating.
+HEATING_BIT = 0x01
+
+
+@dataclass(frozen=True, kw_only=True)
+class StatusSensorDescription(SensorEntityDescription):
+    """A sensor that shows one /status field, converted from its string."""
+
+    field: str
+    convert: Callable[[Any], float | int | None] = as_float
+
+
+_CELSIUS = {
+    "device_class": SensorDeviceClass.TEMPERATURE,
+    "state_class": SensorStateClass.MEASUREMENT,
+    "native_unit_of_measurement": UnitOfTemperature.CELSIUS,
+}
+
+STATUS_SENSORS: tuple[StatusSensorDescription, ...] = (
+    # Water temperature in the tank.
+    StatusSensorDescription(key="current_temperature", field="T_Avg", **_CELSIUS),
+    # Around the heater and its electronics.
+    StatusSensorDescription(
+        key="ambient_temperature", field="TAmb", entity_category=EntityCategory.DIAGNOSTIC, **_CELSIUS
+    ),
+    # Disabled by default, as signal strength usually is.
+    StatusSensorDescription(
+        key="wifi_signal",
+        field="Rssi",
+        convert=as_int,
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    # Minutes. Read 20 while heating 40 -> 46 C in manual and 0 when idle,
+    # so probably the time left to reach the target; not yet confirmed to
+    # count down, so the name stays neutral.
+    StatusSensorDescription(
+        key="time_remaining",
+        field="TimeRemaining",
+        convert=as_int,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+)
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: ThermowattCoordinator = hass.data[DOMAIN][entry.entry_id]
-    element_kw = entry.options.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
-
-    entities: list[SensorEntity] = []
+    kw = entry.options.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
+    new: list[SensorEntity] = []
     for serial in coordinator.devices:
-        entities += [
-            ThermannTemperatureSensor(coordinator, serial),
-            ThermannEnergySensor(coordinator, serial, element_kw),
-            ThermannAmbientTemperatureSensor(coordinator, serial),
-            ThermannWifiSignalSensor(coordinator, serial),
-            ThermannTimeRemainingSensor(coordinator, serial),
-        ]
-    # Requests are per account, so one sensor, on the first heater's device.
+        new.extend(ThermannStatusSensor(coordinator, serial, desc) for desc in STATUS_SENSORS)
+        new.append(ThermannEnergySensor(coordinator, serial, kw))
     if coordinator.devices:
-        entities.append(ThermannApiRequestsSensor(coordinator, next(iter(coordinator.devices))))
-    async_add_entities(entities)
+        # The request count belongs to the account, not a heater; it goes
+        # on the first heater's device.
+        first = next(iter(coordinator.devices))
+        new.append(ThermannApiRequestsSensor(coordinator, first))
+    async_add_entities(new)
 
 
-class ThermannTemperatureSensor(ThermannEntity, SensorEntity):
-    """Current tank temperature as a standalone sensor."""
+class ThermannStatusSensor(ThermannEntity, SensorEntity):
+    """One /status field (see STATUS_SENSORS)."""
 
-    _attr_translation_key = "current_temperature"
-    _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    entity_description: StatusSensorDescription
 
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "current_temperature")
-
-    @property
-    def native_value(self) -> float | None:
-        return as_float(self.status.get("T_Avg"))
-
-
-class ThermannAmbientTemperatureSensor(ThermannEntity, SensorEntity):
-    """TAmb from /status: the temperature around the heater / its electronics."""
-
-    _attr_translation_key = "ambient_temperature"
-    _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "ambient_temperature")
+    def __init__(
+        self, coordinator: ThermowattCoordinator, serial: str, description: StatusSensorDescription
+    ) -> None:
+        super().__init__(coordinator, serial, description.key)
+        self.entity_description = description
+        self._attr_translation_key = description.key
 
     @property
-    def native_value(self) -> float | None:
-        return as_float(self.status.get("TAmb"))
-
-
-class ThermannWifiSignalSensor(ThermannEntity, SensorEntity):
-    """Wi-Fi signal strength (Rssi). Disabled by default, as is usual for RSSI."""
-
-    _attr_translation_key = "wifi_signal"
-    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_entity_registry_enabled_default = False
-
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "wifi_signal")
-
-    @property
-    def native_value(self) -> int | None:
-        return as_int(self.status.get("Rssi"))
-
-
-class ThermannTimeRemainingSensor(ThermannEntity, SensorEntity):
-    """TimeRemaining from /status, in minutes.
-
-    Read 20 while heating 40 -> 46 C in manual and 0 when idle, so it looks
-    like the heater's estimate of time left to reach the target. Not yet
-    confirmed to count down; the name stays neutral until it is.
-    """
-
-    _attr_translation_key = "time_remaining"
-    _attr_device_class = SensorDeviceClass.DURATION
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
-        super().__init__(coordinator, serial, "time_remaining")
-
-    @property
-    def native_value(self) -> int | None:
-        return as_int(self.status.get("TimeRemaining"))
+    def native_value(self) -> float | int | None:
+        desc = self.entity_description
+        return desc.convert(self.status.get(desc.field))
 
 
 class ThermannApiRequestsSensor(ThermannEntity, SensorEntity):
@@ -149,25 +143,24 @@ class ThermannApiRequestsSensor(ThermannEntity, SensorEntity):
         return self.coordinator.client.request_counts()["total"]
 
     @property
-    def extra_state_attributes(self) -> dict:
-        counts = self.coordinator.client.request_counts()
-        since = dt_util.utc_from_timestamp(self.coordinator.client.counting_since)
-        return {
-            **{kind: counts[kind] for kind in REQUEST_KINDS},
-            "counting_since": since.isoformat(),
-            # False until 24 h have passed since Home Assistant started.
-            "full_day": dt_util.utcnow() - since >= timedelta(days=1),
-        }
+    def extra_state_attributes(self) -> dict[str, Any]:
+        client = self.coordinator.client
+        counts = client.request_counts()
+        since = dt_util.utc_from_timestamp(client.counting_since)
+        attrs: dict[str, Any] = {kind: counts[kind] for kind in REQUEST_KINDS}
+        attrs["counting_since"] = since.isoformat()
+        # False until Home Assistant has been running for a whole day.
+        attrs["full_day"] = dt_util.utcnow() - since >= timedelta(days=1)
+        return attrs
 
 
 class ThermannEnergySensor(ThermannEntity, RestoreSensor):
-    """Estimated cumulative energy use, integrated from heating on/off time * element kW.
+    """An energy estimate: element power x time the heater reports heating.
 
-    This is an estimate, not a measurement from a real power meter: it assumes
-    the element draws a constant `element_kw` (set in the integration's
-    Configure/Options screen) for the entire time the cloud reports it as
-    heating. Time while polls fail is not counted (it may under-count after an
-    outage, never over-count). Suitable for rough tracking, not billing.
+    No meter is involved. Between two successful polls, if the second one
+    says the element is on, the element's rated power (Configure, default
+    3.6 kW) counts for the time in between. Rough tracking only; it can
+    under-count after outages and never counts time it has no reading for.
     """
 
     _attr_translation_key = "energy"
@@ -177,39 +170,41 @@ class ThermannEnergySensor(ThermannEntity, RestoreSensor):
 
     def __init__(self, coordinator: ThermowattCoordinator, serial: str, element_kw: float) -> None:
         super().__init__(coordinator, serial, "energy")
-        self._element_kw = element_kw
-        self._total_kwh = 0.0
-        self._last_update = None
+        self._kw = element_kw
+        self._kwh = 0.0
+        # When the last successful poll was counted; None until added.
+        self._counted_until: datetime | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last_data = await self.async_get_last_sensor_data()
-        if last_data is not None and last_data.native_value is not None:
-            restored = as_float(last_data.native_value)
-            self._total_kwh = restored if restored is not None else 0.0
-        self._last_update = dt_util.utcnow()
+        # Carry the total across restarts; the restart gap itself isn't counted.
+        if (saved := await self.async_get_last_sensor_data()) is not None:
+            self._kwh = as_float(saved.native_value) or 0.0
+        self._counted_until = dt_util.utcnow()
 
     @property
     def native_value(self) -> float:
-        return round(self._total_kwh, 3)
+        return round(self._kwh, 3)
 
     @property
-    def extra_state_attributes(self) -> dict:
-        return {"element_kw": self._element_kw}
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"element_kw": self._kw}
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        # Only a successful poll is evidence of the heating state. Failed polls
-        # (outage, rate limit) reuse the old data, so they add nothing, and the
-        # gap to the next good poll is capped at twice the poll interval: after
-        # an hour-long quota backoff one "heating" reading must not count as an
-        # hour of heating.
+        # A failed poll keeps the previous data, which says nothing about the
+        # time since, so only successful polls count. The gap is capped at two
+        # poll intervals: after an hour-long quota backoff, one "heating"
+        # reading must not become an hour of heating.
         if self.coordinator.last_update_success:
-            now = dt_util.utcnow()
-            if self._last_update is not None:
-                cap = 2 * self.coordinator.base_interval.total_seconds()
-                elapsed = min((now - self._last_update).total_seconds(), cap)
-                if elapsed > 0 and (as_int(self.status.get("WaterHeaterSts")) or 0) & 1:
-                    self._total_kwh += self._element_kw * elapsed / 3600
-            self._last_update = now
+            self._count_since_last_poll(dt_util.utcnow())
         super()._handle_coordinator_update()
+
+    def _count_since_last_poll(self, now: datetime) -> None:
+        if self._counted_until is not None:
+            seconds = (now - self._counted_until).total_seconds()
+            seconds = min(seconds, 2 * self.coordinator.base_interval.total_seconds())
+            heating = (as_int(self.status.get("WaterHeaterSts")) or 0) & HEATING_BIT
+            if heating and seconds > 0:
+                self._kwh += self._kw * seconds / 3600
+        self._counted_until = now

@@ -40,6 +40,22 @@ def decode_mode(cmd: Any) -> str | None:
     return family if value & CMD_ON_BIT else "off"
 
 
+def _heater_device(coordinator: ThermowattCoordinator, serial: str) -> DeviceInfo:
+    """The device page for one heater, with firmware from its first reading."""
+    reading = (coordinator.data or {}).get(serial, {})
+    wifi = reading.get("Wifi_SW_Version")
+    return DeviceInfo(
+        name=coordinator.devices[serial],
+        serial_number=serial,
+        identifiers={(DOMAIN, serial)},  # keyed by serial: never change it
+        manufacturer="Thermowatt",
+        model="Thermann Smart Electric",
+        model_id=coordinator.device_types.get(serial),
+        sw_version=reading.get("Tmec_SW_Version"),
+        hw_version=None if not wifi else f"Wi-Fi module {wifi}",
+    )
+
+
 class ThermannEntity(CoordinatorEntity[ThermowattCoordinator]):
     """One entity of one heater. Status comes from the shared /status poll."""
 
@@ -50,19 +66,7 @@ class ThermannEntity(CoordinatorEntity[ThermowattCoordinator]):
         self._serial = serial
         if key is not None:
             self._attr_unique_id = f"thermann_{serial}_{key}"
-        status = coordinator.data.get(serial, {}) if coordinator.data else {}
-        firmware = status.get("Tmec_SW_Version")
-        wifi_firmware = status.get("Wifi_SW_Version")
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, serial)},
-            manufacturer="Thermowatt",
-            name=coordinator.devices[serial],
-            model="Thermann Smart Electric",
-            model_id=coordinator.device_types.get(serial),
-            sw_version=firmware,
-            hw_version=f"Wi-Fi module {wifi_firmware}" if wifi_firmware else None,
-            serial_number=serial,
-        )
+        self._attr_device_info = _heater_device(coordinator, serial)
 
     @property
     def status(self) -> dict[str, Any]:
