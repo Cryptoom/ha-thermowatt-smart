@@ -109,21 +109,6 @@ This project builds on:
 - [waterheater-dev/ha-thermowatt-heater](https://github.com/waterheater-dev/ha-thermowatt-heater) - the original Home Assistant add-on that reverse-engineered the Thermowatt cloud API.
 - [MitchellSaunders/ha-thermann](https://github.com/MitchellSaunders/ha-thermann) - the port of that add-on to a native integration, which this repository was forked from.
 
+Since then it has been largely reworked: rate-limit-safe polling and login handling, no stored password, re-authentication, device-reported limits, fault and diagnostic sensors, and Home Assistant 2026.11 support. Report problems in [this repository's issues](https://github.com/m4dm4xcy/ha-thermann/issues), not upstream.
+
 Thermowatt and its logo are trademarks of Thermowatt S.p.A., used only to identify the heaters this integration works with. This is an independent project, not made or endorsed by Thermowatt.
-
-Since then it has been largely reworked: rate-limit-safe polling and login handling, no stored password, re-authentication, device-reported limits, fault and diagnostic sensors, Home Assistant 2026.11 support, and tests. Report problems in [this repository's issues](https://github.com/m4dm4xcy/ha-thermann/issues), not upstream.
-
-## Development
-
-```bash
-pip install -r requirements_test.txt
-pytest
-```
-
-The tests run the integration inside a real Home Assistant core with the cloud API mocked. CI runs them on the oldest supported Home Assistant (2024.11), a recent one and the newest the test harness supports.
-
-To see what the real API returns for your account (for example after a firmware or app update), run the read-only probe from a terminal. It asks for your credentials at a hidden prompt, sends one login, one `/user-info` and one `/status` per heater (and, if you say yes, two more reads per heater: the auto schedule and the heater settings), and writes a redacted `tools/thermowatt_probe.json` (git-ignored). It uses part of the daily quota, so run it only when needed:
-
-```bash
-python3 -I tools/thermowatt_probe.py
-``` GitHub Actions also runs `hassfest` and HACS validation on every push and weekly.

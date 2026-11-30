@@ -1,5 +1,8 @@
 name: Validate
 
+# hassfest and the HACS action: required for HACS and the default store.
+# The unit tests are kept outside the repository and run before pushing.
+
 on:
   push:
   pull_request:
@@ -25,30 +28,3 @@ jobs:
           category: integration
           # license: waiting for the upstream authors to license their code.
           ignore: license
-
-  tests:
-    name: tests (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Oldest HA the integration declares support for (hacs.json)
-          - name: oldest
-            python: "3.12"
-            install: -r requirements_test_oldest.txt
-          # A recent HA line, pinned in requirements_test.txt
-          - name: pinned
-            python: "3.13"
-            install: -r requirements_test.txt
-          # Newest HA the test harness ships; catches upcoming breakages
-          - name: latest
-            python: "3.14"
-            install: pytest-homeassistant-custom-component
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-      - run: pip install ${{ matrix.install }}
-      - run: pytest -q
