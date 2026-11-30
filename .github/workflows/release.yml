@@ -33,8 +33,9 @@ jobs:
             echo "$TAG already released"
             exit 0
           fi
-          # Home Assistant shows "<version> - <release title>", so the title
-          # describes the change instead of repeating the version: the
+          # Titled with the version only (as e.g. frenck/spook does); what
+          # changed goes in a bold headline at the top of the notes: the
           # commit subject, without a trailing "(x.y.z)".
-          TITLE="$(git log -1 --format=%s "$GITHUB_SHA" | sed -E 's/ *\(v?[0-9]+(\.[0-9]+)*\)$//')"
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "${TITLE:-${TAG#v}}" --generate-notes
+          SUMMARY="$(git log -1 --format=%s "$GITHUB_SHA" | sed -E 's/ *\(v?[0-9]+(\.[0-9]+)*\)$//')"
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "**${SUMMARY}**" --generate-notes
