@@ -1,14 +1,17 @@
-"""Constants for the Thermann Smart integration."""
+"""Shared names and numbers for the Thermann Smart integration."""
+from typing import Final
 
-DOMAIN = "thermann"
+DOMAIN: Final = "thermann"
 
-CONF_APP_VERSION = "app_version"
-DEFAULT_APP_VERSION = "3.16"  # MyThermowatt version as of 2026-11
+# The cloud service and the key every copy of the MyThermowatt app sends on
+# login and token refresh. It identifies the app, not a user, so it isn't a
+# secret of anyone's account.
+BASE_URL: Final = "https://myapp-connectivity.com/api/v1"
+API_KEY: Final = "YVjArWssxKH631jv1dnnWOTr6gijsSAGz7rQJ4hJoUNRffxYvbQaMbePBEZalena"
 
-# Extracted from the MyThermowatt / Thermann Control app. Identifies requests
-# as coming from "the app" - not a user secret, shared across all app users.
-API_KEY = "YVjArWssxKH631jv1dnnWOTr6gijsSAGz7rQJ4hJoUNRffxYvbQaMbePBEZalena"
-BASE_URL = "https://myapp-connectivity.com/api/v1"
+# App version reported to the cloud; stored per entry, changeable in Reconfigure.
+CONF_APP_VERSION: Final = "app_version"
+DEFAULT_APP_VERSION: Final = "3.16"  # MyThermowatt version as of 2026-11
 
 # The vendor's daily request quota is undocumented. Other projects measured a
 # "Daily request limit exceeded" rejection after ~469 requests in a UTC day,
@@ -44,14 +47,15 @@ CMD_FAMILIES = {
     16: "auto",  # 17 when on
     64: "holiday",  # 65 when on
 }
+# Off, then the families in Cmd bit order: the order shown in the UI.
+OPERATION_MODES = ["off", *CMD_FAMILIES.values()]
 
-OPERATION_MODES = ["off", "eco", "manual", "auto", "holiday"]
+# Used only when /status lacks the heater's own T_set_min / T_set_max
+# (20 / 70 on a Thermann Smart Electric). The default setpoint is what
+# "manual" uses before any setpoint has been seen.
+MIN_TEMP, MAX_TEMP, DEFAULT_TEMP = 20, 70, 60
 
-# Fallback limits only: the heater reports its own in /status as T_set_min /
-# T_set_max (observed 20 / 70 on a Thermann Smart Electric).
-MIN_TEMP = 20
-MAX_TEMP = 70
-DEFAULT_TEMP = 60
-
-CONF_ELEMENT_KW = "element_kw"
-DEFAULT_ELEMENT_KW = 3.6  # typical AU electric HWS element size; user-configurable
+# Heating element power for the estimated energy sensor (options flow).
+# Thermann's electric models commonly use a 3.6 kW element.
+CONF_ELEMENT_KW: Final = "element_kw"
+DEFAULT_ELEMENT_KW: Final = 3.6

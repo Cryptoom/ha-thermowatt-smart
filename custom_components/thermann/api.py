@@ -1,9 +1,8 @@
-"""Minimal client for the Thermowatt (MyThermowatt / Thermann Control) cloud API.
+"""Talks to Thermowatt's cloud service, the one behind the MyThermowatt app.
 
-Reverse-engineered from the official app's traffic. This is a synchronous
-client using `requests`; callers inside Home Assistant must run its methods
-via `hass.async_add_executor_job(...)` rather than calling them directly from
-the event loop.
+There is no published API: addresses, headers and field names are the ones
+the app uses. Every method blocks (it uses `requests`), so Home Assistant
+code calls them through `hass.async_add_executor_job`.
 
 Rate-limit safety rules this client follows:
 - It never sends a password login on its own. `login()` is only called
@@ -38,6 +37,11 @@ from .const import API_KEY, BASE_URL
 _LOGGER = logging.getLogger(__name__)
 
 _TIMEOUT = 15
+# Modes switched with a bodyless POST; manual and holiday carry a body.
+_BARE_MODE_ENDPOINTS = {"eco": "/eco", "auto": "/auto", "off": "/off"}
+_HOLIDAY_DAYS = 30
+# How the app identifies itself; the version is added per client.
+_APP_IDENTITY = {"app": "MyThermowatt", "platform": "iOS", "lang": "en"}
 
 # Request kinds counted for the "API requests (24 h)" sensor.
 REQUEST_KINDS = ("status", "token_renewal", "login", "command", "device_list")
@@ -78,7 +82,7 @@ def _jwt_expiry(token: str | None) -> float | None:
 
 
 class ThermowattApiError(Exception):
-    """Raised for any non-2xx response or network failure."""
+    """The cloud refused a request, answered with an error, or couldn't be reached."""
 
 
 class ThermowattAuthError(ThermowattApiError):
@@ -126,7 +130,7 @@ def _retry_after(resp: requests.Response) -> float | None:
 
 
 class ThermowattClient:
-    """Thin wrapper around the Thermowatt REST API."""
+    """One Thermowatt account: its session tokens and the requests made with them."""
 
     def __init__(
         self,
@@ -137,16 +141,15 @@ class ThermowattClient:
         access_token: str | None = None,
         refresh_token: str | None = None,
     ) -> None:
-        self._email = email
-        self._password = password
+        self._email, self._password = email, password
+        # The app sends a per-install ID with every login; we keep one per entry.
         self._device_uuid = device_uuid
+        # Sent as the app version; the cloud may refuse logins from old ones.
         self._app_version = app_version
-        self._access_token = access_token
-        self._refresh_token = refresh_token
-        # A single session is intentional: it preserves cookies set by the
-        # backend's load balancer between requests. Headers are passed per
-        # request (never stored on the session) so concurrent calls from
-        # different executor threads can't clobber each other.
+        self._access_token, self._refresh_token = access_token, refresh_token
+        # One HTTP session for all calls keeps connections (and any cookies
+        # the service sets) alive. Its default headers stay empty: each call
+        # passes its own, so worker threads never share mutable header state.
         self.session = requests.Session()
         # Serialises requests so a poll and a user command can't both hit a
         # 401 and race to refresh the same refresh token.
@@ -174,12 +177,7 @@ class ThermowattClient:
         return bool(self._access_token and self._refresh_token)
 
     def _base_headers(self, *, api_key: bool = False, serial: str | None = None) -> dict[str, str]:
-        headers = {
-            "app": "MyThermowatt",
-            "platform": "iOS",
-            "version": self._app_version,
-            "lang": "en",
-        }
+        headers = {**_APP_IDENTITY, "version": self._app_version}
         if self._access_token:
             headers["Authorization"] = f"Bearer {self._access_token}"
         if api_key:
@@ -216,8 +214,8 @@ class ThermowattClient:
 
     @staticmethod
     def _parse_tokens(resp: requests.Response) -> tuple[str, str]:
-        result = resp.json()["result"]
-        return result["accessToken"], result["refreshToken"]
+        tokens = resp.json()["result"]
+        return tokens["accessToken"], tokens["refreshToken"]
 
     # ------------------------------------------------------------------ auth
 
@@ -226,12 +224,8 @@ class ThermowattClient:
         if not self._password:
             raise ThermowattAuthError("No password available; re-authentication required")
         with self._lock:
-            payload = {
-                "username": self._email,
-                "password": self._password,
-                "device_id": self._device_uuid,
-            }
-            resp = self._send("POST", f"{BASE_URL}/login", self._base_headers(api_key=True), json=payload)
+            credentials = dict(username=self._email, password=self._password, device_id=self._device_uuid)
+            resp = self._send("POST", f"{BASE_URL}/login", self._base_headers(api_key=True), json=credentials)
 
             if resp.status_code == 429:
                 raise ThermowattRateLimitError("Login rate limited (HTTP 429)", _retry_after(resp))
@@ -240,24 +234,18 @@ class ThermowattClient:
                     raise ThermowattRateLimitError(f"Login refused: {error}", daily=True)
                 raise ThermowattAuthError(f"Login refused: {error}")
             if resp.status_code in (400, 401, 403):
-                raise ThermowattAuthError(
-                    f"Login rejected with HTTP {resp.status_code}. Check email/password, or "
-                    "whether the Thermann Control / MyThermowatt app has a newer version "
-                    "than the app_version configured for this integration."
-                )
+                hint = "check the email and password, and the app version set for this account"
+                raise ThermowattAuthError(f"Login rejected (HTTP {resp.status_code}): {hint}")
             if resp.status_code != 200:
                 raise ThermowattApiError(f"Login failed with HTTP {resp.status_code}")
-            try:
-                self._access_token, self._refresh_token = self._parse_tokens(resp)
-            except (KeyError, ValueError, TypeError) as err:
-                raise ThermowattApiError(f"Unexpected login response shape: {err}") from err
+            self._store_tokens(resp, on_error=ThermowattApiError)
 
     def _refresh_locked(self) -> bool:
         """Try to refresh the access token once. Caller must hold the lock."""
-        if not self._refresh_token:
+        if self._refresh_token is None or self._refresh_token == "":
             return False
-        payload = {"username": self._email, "refreshToken": self._refresh_token}
-        resp = self._send("POST", f"{BASE_URL}/refresh", self._base_headers(api_key=True), json=payload)
+        body = dict(username=self._email, refreshToken=self._refresh_token)
+        resp = self._send("POST", f"{BASE_URL}/refresh", self._base_headers(api_key=True), json=body)
         if resp.status_code == 429:
             raise ThermowattRateLimitError("Token refresh rate limited (HTTP 429)", _retry_after(resp))
         if resp.status_code == 200 and (error := _body_error(resp)):
@@ -265,13 +253,22 @@ class ThermowattClient:
                 raise ThermowattRateLimitError(f"Token refresh refused: {error}", daily=True)
             _LOGGER.debug("Token refresh refused: %s", error)
             return False
-        if resp.status_code != 200:
-            _LOGGER.debug("Token refresh failed: HTTP %s", resp.status_code)
-            return False
+        if resp.status_code == 200:
+            return self._store_tokens(resp, on_error=None)
+        _LOGGER.debug("Token refresh failed: HTTP %s", resp.status_code)
+        return False
+
+    def _store_tokens(self, resp: requests.Response, on_error: type[Exception] | None) -> bool:
+        """Keep the tokens a login/refresh reply carries.
+
+        A reply without them raises `on_error`, or returns False when it's None.
+        """
         try:
             self._access_token, self._refresh_token = self._parse_tokens(resp)
-        except (KeyError, ValueError, TypeError):
-            return False
+        except (KeyError, ValueError, TypeError) as err:
+            if on_error is None:
+                return False
+            raise on_error(f"Login reply without tokens: {err}") from err
         return True
 
     # ------------------------------------------------------------------ requests
@@ -297,9 +294,9 @@ class ThermowattClient:
         else:
             _LOGGER.debug("Early token refresh failed; continuing with the current token")
 
-    def _request(self, method: str, endpoint: str, serial: str | None = None, **kwargs) -> requests.Response:
-        """Send an authenticated request; raise on any non-200 response."""
-        url = f"{BASE_URL}{endpoint}"
+    def _request(self, method: str, endpoint: str, *, serial: str | None = None, **kwargs: Any) -> requests.Response:
+        """A request with the session token (and serial header); errors raise."""
+        url = BASE_URL + endpoint
         extra_headers = kwargs.pop("headers", None) or {}
 
         with self._lock:
@@ -332,12 +329,13 @@ class ThermowattClient:
     @staticmethod
     def _result(resp: requests.Response) -> Any:
         try:
-            return resp.json().get("result", {})
+            body = resp.json()
         except ValueError as err:
             raise ThermowattApiError(f"Invalid JSON from {resp.url}") from err
+        return body.get("result", {}) if isinstance(body, dict) else {}
 
     def list_devices(self) -> list[dict[str, Any]]:
-        """Return the list of thermostats/boilers on this account."""
+        """The heaters this account can see (its own and ones shared with it)."""
         result = self._result(self._request("GET", "/user-info"))
         return result.get("termostati", []) if isinstance(result, dict) else []
 
@@ -349,20 +347,27 @@ class ThermowattClient:
         return result
 
     def set_temperature(self, serial: str, temp_c: int) -> None:
+        """Manual mode at this temperature (the only way the API sets one)."""
         self._request("POST", "/manual", serial=serial, json={"T_SetPoint": temp_c})
 
     def set_mode(self, serial: str, mode: str, current_setpoint: int = 60) -> None:
-        text_plain = {"headers": {"Content-Type": "text/plain"}, "data": ""}
+        """Switch modes the way the app's mode buttons do.
+
+        Manual needs a temperature, so it gets the last manual setpoint.
+        Holiday needs an end date; it is set 30 days ahead and the heater
+        stays in holiday until another mode is chosen. The others are bare
+        POSTs (the app sends them with an empty text body).
+        """
         if mode == "manual":
-            self._request("POST", "/manual", serial=serial, json={"T_SetPoint": current_setpoint})
-        elif mode == "eco":
-            self._request("POST", "/eco", serial=serial, **text_plain)
-        elif mode == "auto":
-            self._request("POST", "/auto", serial=serial, **text_plain)
-        elif mode == "holiday":
-            future_date = (datetime.date.today() + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
-            self._request("POST", "/holiday", serial=serial, json={"end_date": future_date})
-        elif mode == "off":
-            self._request("POST", "/off", serial=serial, **text_plain)
-        else:
-            raise ValueError(f"Unknown mode: {mode}")
+            self.set_temperature(serial, current_setpoint)
+            return
+        if mode == "holiday":
+            ends = datetime.date.today() + datetime.timedelta(days=_HOLIDAY_DAYS)
+            self._request("POST", "/holiday", serial=serial, json={"end_date": ends.isoformat()})
+            return
+        if mode not in _BARE_MODE_ENDPOINTS:
+            raise ValueError(f"Not a Thermowatt mode: {mode!r}")
+        self._request(
+            "POST", _BARE_MODE_ENDPOINTS[mode], serial=serial,
+            headers={"Content-Type": "text/plain"}, data="",
+        )

@@ -76,13 +76,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             )
         self._base_interval = timedelta(seconds=max(configured, MIN_POLL_INTERVAL))
         super().__init__(
-            hass,
-            _LOGGER,
-            config_entry=entry,
-            name=DOMAIN,
-            update_interval=self._base_interval,
+            hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=self._base_interval
         )
-        self.client = client
+        self.client: ThermowattClient = client
         # Refresh the token early enough that one poll lands before expiry.
         client.refresh_margin = self._base_interval.total_seconds() + 60
         self.devices = {d["seriale"]: d.get("nome", "Boiler") for d in devices if d.get("seriale")}
@@ -139,10 +135,15 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._async_rate_limit_issue(err)
         self.async_set_update_error(UpdateFailed(f"{err}; first poll in {self.update_interval}"))
 
-    def _poll_all(self) -> dict[str, dict]:
-        # One /status call per device. /user-info is account-level and only
-        # fetched once at setup.
-        return {serial: self.client.get_status(serial) for serial in self.devices}
+    def _read_every_heater(self) -> dict[str, dict]:
+        """One /status per heater: the only request a poll makes.
+
+        The heater list itself (/user-info) is read once, at setup.
+        """
+        readings: dict[str, dict] = {}
+        for serial in self.devices:
+            readings[serial] = self.client.get_status(serial)
+        return readings
 
     def _back_off(self, retry_after: float | None, quota: bool = False) -> None:
         if quota:
@@ -161,7 +162,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     async def _async_update_data(self) -> dict[str, dict]:
         try:
-            data = await self.hass.async_add_executor_job(self._poll_all)
+            data = await self.hass.async_add_executor_job(self._read_every_heater)
         except ThermowattAuthError as err:
             # Stops polling and asks the user to re-authenticate. We never
             # retry a password login automatically.
@@ -197,16 +198,13 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Thermann Smart from a config entry."""
+    """Start one account: reuse its session, read its heaters, start polling."""
+    data = entry.data
+    # A password is only stored by versions before 0.3.0; it is deleted
+    # below as soon as there is a working session.
     client = ThermowattClient(
-        email=entry.data[CONF_EMAIL],
-        # Only present on entries created before v0.3.0; removed below once
-        # we hold a working session.
-        password=entry.data.get(CONF_PASSWORD),
-        device_uuid=entry.data[CONF_DEVICE_UUID],
-        app_version=entry.data[CONF_APP_VERSION],
-        access_token=entry.data.get(CONF_ACCESS_TOKEN),
-        refresh_token=entry.data.get(CONF_REFRESH_TOKEN),
+        data[CONF_EMAIL], data.get(CONF_PASSWORD), data[CONF_DEVICE_UUID], data[CONF_APP_VERSION],
+        access_token=data.get(CONF_ACCESS_TOKEN), refresh_token=data.get(CONF_REFRESH_TOKEN),
     )
 
     def _connect() -> list[dict]:
@@ -259,8 +257,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry, data={k: v for k, v in entry.data.items() if k != CONF_PASSWORD}
         )
 
-    if not devices:
-        raise ConfigEntryNotReady("Thermowatt account returned zero devices")
+    if len(devices) == 0:
+        raise ConfigEntryNotReady("No heaters on this Thermowatt account (yet)")
 
     if rate_limited is None:
         heaters = [
@@ -277,9 +275,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         coordinator.async_start_rate_limited(rate_limited)
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    hass.data.setdefault(DOMAIN, {})
+    hass.data[DOMAIN][entry.entry_id] = coordinator
+    remove_listener = entry.add_update_listener(_async_update_listener)
+    entry.async_on_unload(remove_listener)
 
     # 0.9.8-0.9.9 had "Scheduled temperature" / "Comfort temperature"
     # numbers; they were removed in 0.9.10. Delete the leftovers instead of
@@ -312,9 +311,10 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unloaded:
-        coordinator: ThermowattCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
-        coordinator.async_clear_issue()
-        await hass.async_add_executor_job(coordinator.client.session.close)
-    return unloaded
+    """Stop polling, drop the Repairs notice and close the HTTP session."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    coordinator: ThermowattCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
+    coordinator.async_clear_issue()
+    await hass.async_add_executor_job(coordinator.client.session.close)
+    return True
