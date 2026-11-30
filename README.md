@@ -110,6 +110,10 @@ This project builds on:
 - [waterheater-dev/ha-thermowatt-heater](https://github.com/waterheater-dev/ha-thermowatt-heater) - the original Home Assistant add-on that reverse-engineered the Thermowatt cloud API.
 - [MitchellSaunders/ha-thermann](https://github.com/MitchellSaunders/ha-thermann) - the port of that add-on to a native integration, which this repository was forked from.
 
-Since then it has been largely reworked: rate-limit-safe polling and login handling, no stored password, re-authentication, device-reported limits, fault and diagnostic sensors, and Home Assistant 2026.11 support. Report problems in [this repository's issues](https://github.com/m4dm4xcy/ha-thermann/issues), not upstream.
+Since then it has been rewritten from the ground up (version 0.9.11), with rate-limit-safe polling and login handling, no stored password, re-authentication, device-reported limits, fault and diagnostic sensors, and Home Assistant 2026.11 support. Report problems in [this repository's issues](https://github.com/m4dm4xcy/ha-thermann/issues), not upstream.
 
 Thermowatt and its logo are trademarks of Thermowatt S.p.A., used only to identify the heaters this integration works with. This is an independent project, not made or endorsed by Thermowatt.
+
+## License
+
+[MIT](LICENSE), for the code and documentation in this repository, which were rewritten for version 0.9.11. The Thermowatt logo in `custom_components/thermann/brand/` is Thermowatt's trademark and is not covered by the licence.

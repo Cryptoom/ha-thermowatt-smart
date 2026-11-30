@@ -26,5 +26,3 @@ jobs:
       - uses: hacs/action@main
         with:
           category: integration
-          # license: waiting for the upstream authors to license their code.
-          ignore: license
