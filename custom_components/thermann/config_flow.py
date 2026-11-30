@@ -28,13 +28,19 @@ from .const import (
     MIN_POLL_INTERVAL,
 )
 
-STEP_USER_DATA_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_EMAIL): str,
-        vol.Required(CONF_PASSWORD): str,
-        vol.Optional(CONF_APP_VERSION, default=DEFAULT_APP_VERSION): str,
-    }
-)
+def _account_schema(*, email: str | None = None, ask_email: bool = True,
+                    app_version: str = DEFAULT_APP_VERSION) -> vol.Schema:
+    """The sign-in form: email (unless it is fixed), password, app version.
+
+    The password field never gets a default: it is typed every time.
+    """
+    fields: dict[Any, Any] = {}
+    if ask_email:
+        key = vol.Required(CONF_EMAIL) if email is None else vol.Required(CONF_EMAIL, default=email)
+        fields[key] = str
+    fields[vol.Required(CONF_PASSWORD)] = str
+    fields[vol.Optional(CONF_APP_VERSION, default=app_version)] = str
+    return vol.Schema(fields)
 
 
 async def _login(
@@ -50,9 +56,7 @@ async def _login(
     With `serials` (a list), also fetches the account's heaters (one
     /user-info request) and fills the list with their serial numbers.
     """
-    client = ThermowattClient(
-        email=email, password=password, device_uuid=device_uuid, app_version=app_version
-    )
+    client = ThermowattClient(email, password, device_uuid, app_version)
 
     def _run() -> None:
         client.login()
@@ -77,10 +81,10 @@ def _error_key(err: Exception) -> str:
     return "unknown"
 
 
-class ThermowattSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Thermann Smart."""
+class ThermannConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Adding an account, signing in again, and switching accounts."""
 
-    VERSION = 1
+    VERSION = 1  # entry data layout; bump only with a migration
 
     def _update_and_finish(self, entry: config_entries.ConfigEntry, reason: str, **changes: Any):
         """Save the new account details and end the flow, reloading the entry.
@@ -97,44 +101,34 @@ class ThermowattSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> "ThermannOptionsFlow":
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> ThermannOptionsFlow:
         return ThermannOptionsFlow()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
-        errors: dict[str, str] = {}
-        if user_input is not None:
-            await self.async_set_unique_id(user_input[CONF_EMAIL].lower())
-            self._abort_if_unique_id_configured()
+        """Add an account: one login, and its session is kept for setup."""
+        if user_input is None:
+            return self.async_show_form(step_id="user", data_schema=_account_schema())
 
-            device_uuid = str(uuid.uuid4())
-            try:
-                tokens = await _login(
-                    self.hass,
-                    user_input[CONF_EMAIL],
-                    user_input[CONF_PASSWORD],
-                    user_input[CONF_APP_VERSION],
-                    device_uuid,
-                )
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = _error_key(err)
-            else:
-                # Store the tokens so setup reuses this session instead of
-                # sending a second login straight away.
-                # The password is used for this one login and never stored:
-                # HA keeps config entries as plain JSON on disk and in backups.
-                return self.async_create_entry(
-                    title=user_input[CONF_EMAIL],
-                    data={
-                        CONF_EMAIL: user_input[CONF_EMAIL],
-                        CONF_APP_VERSION: user_input[CONF_APP_VERSION],
-                        CONF_DEVICE_UUID: device_uuid,
-                        **tokens,
-                    },
-                )
-
-        return self.async_show_form(
-            step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
-        )
+        email = user_input[CONF_EMAIL]
+        await self.async_set_unique_id(email.lower())
+        self._abort_if_unique_id_configured()
+        # A new install ID for this entry; reauth and reconfigure keep it.
+        install_id = f"{uuid.uuid4()}"
+        try:
+            tokens = await _login(
+                self.hass, email, user_input[CONF_PASSWORD], user_input[CONF_APP_VERSION], install_id
+            )
+        except Exception as err:  # noqa: BLE001
+            return self.async_show_form(
+                step_id="user", data_schema=_account_schema(), errors={"base": _error_key(err)}
+            )
+        # Only the session tokens are kept, never the password (Home
+        # Assistant stores entries as plain JSON, backups included). Setup
+        # then uses this session instead of logging in a second time.
+        entry_data = {CONF_EMAIL: email, CONF_APP_VERSION: user_input[CONF_APP_VERSION]}
+        entry_data[CONF_DEVICE_UUID] = install_id
+        entry_data.update(tokens)
+        return self.async_create_entry(title=email, data=entry_data)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]):
         """Triggered when the session can't be refreshed or the account is rate limited."""
@@ -142,8 +136,8 @@ class ThermowattSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None):
         entry = self._get_reauth_entry()
-        errors: dict[str, str] = {}
-        if user_input is not None:
+        errors = {}
+        if user_input:
             app_version = user_input.get(CONF_APP_VERSION, entry.data[CONF_APP_VERSION])
             try:
                 tokens = await _login(
@@ -167,13 +161,8 @@ class ThermowattSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_PASSWORD): str,
-                    vol.Optional(
-                        CONF_APP_VERSION, default=entry.data.get(CONF_APP_VERSION, DEFAULT_APP_VERSION)
-                    ): str,
-                }
+            data_schema=_account_schema(
+                ask_email=False, app_version=entry.data.get(CONF_APP_VERSION, DEFAULT_APP_VERSION)
             ),
             description_placeholders={"email": entry.data[CONF_EMAIL]},
             errors=errors,
@@ -188,8 +177,8 @@ class ThermowattSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         already set up: entities are tied to the heater's serial number.
         """
         entry = self._get_reconfigure_entry()
-        errors: dict[str, str] = {}
-        if user_input is not None:
+        errors = {}
+        if user_input:
             email = user_input[CONF_EMAIL].strip()
             unique_id = email.lower()
             if unique_id != entry.unique_id:
@@ -231,19 +220,11 @@ class ThermowattSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         defaults = user_input or {}
         return self.async_show_form(
             step_id="reconfigure",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_EMAIL, default=defaults.get(CONF_EMAIL, entry.data[CONF_EMAIL])
-                    ): str,
-                    vol.Required(CONF_PASSWORD): str,
-                    vol.Optional(
-                        CONF_APP_VERSION,
-                        default=defaults.get(
-                            CONF_APP_VERSION, entry.data.get(CONF_APP_VERSION, DEFAULT_APP_VERSION)
-                        ),
-                    ): str,
-                }
+            data_schema=_account_schema(
+                email=defaults.get(CONF_EMAIL, entry.data[CONF_EMAIL]),
+                app_version=defaults.get(
+                    CONF_APP_VERSION, entry.data.get(CONF_APP_VERSION, DEFAULT_APP_VERSION)
+                ),
             ),
             errors=errors,
         )
@@ -253,26 +234,20 @@ class ThermannOptionsFlow(config_entries.OptionsFlow):
     """Element power rating (energy estimate) and poll interval."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-
-        # `self.config_entry` only exists on options flows from HA 2024.12;
-        # the handler is the entry ID in every supported version.
-        entry = self.hass.config_entries.async_get_entry(self.handler)
-        options = entry.options if entry else {}
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_ELEMENT_KW, default=options.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
-                ): vol.Coerce(float),
-                vol.Required(
-                    CONF_POLL_INTERVAL,
-                    # Older versions allowed lower values; start the form at
-                    # the value actually in use so it can be submitted as is.
-                    default=max(
-                        options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL), MIN_POLL_INTERVAL
-                    ),
-                ): vol.All(vol.Coerce(int), vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)),
-            }
-        )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        """One form; saving it reloads the entry through its update listener."""
+        if user_input is None:
+            # `self.config_entry` only exists on options flows from HA 2024.12;
+            # the handler is the entry ID in every supported version.
+            entry = self.hass.config_entries.async_get_entry(self.handler)
+            current = dict(entry.options) if entry else {}
+            element_kw = current.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
+            # Older versions allowed shorter intervals; start the form at the
+            # interval actually in use so it can be saved unchanged.
+            interval = max(current.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL), MIN_POLL_INTERVAL)
+            interval_range = vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)
+            form = vol.Schema({
+                vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
+                vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
+            })
+            return self.async_show_form(step_id="init", data_schema=form)
+        return self.async_create_entry(title="", data=user_input)
