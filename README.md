@@ -1,36 +1,37 @@
 # Thermann Smart for Home Assistant
 
-A native Home Assistant **integration** (not an add-on) for Thermowatt-based
-smart electric water heaters, including the Australian **Thermann Smart
-Electric** range. Talks directly to the Thermowatt cloud API used by the
-MyThermowatt / Thermann Control apps - no separate MQTT broker or Docker
-add-on required.
+Control and monitor Wi-Fi water heaters built on Thermowatt's electronics,
+such as the **Thermann Smart Electric** sold in Australia, from Home
+Assistant. The integration uses the same cloud service as the MyThermowatt /
+Thermann Control app, so nothing else needs installing: no add-on, no MQTT
+broker.
 
-Based on earlier community work (see [Credits](#credits)), restructured as a proper `custom_components` integration with:
-
-- Config flow (UI setup, no YAML)
-- Your password is used once to sign in and is **not stored**. Only the session tokens are kept (in `.storage/core.config_entries`, which is plain JSON - treat HA backups as sensitive)
-- No dependency on Mosquitto/MQTT - polling happens inside HA itself via a `DataUpdateCoordinator`
-- TLS certificate verification enabled on all requests (the original add-on had it disabled)
+- Set up from the UI (Settings -> Devices & Services); no YAML.
+- Your password signs in once and is **never stored**. Home Assistant keeps
+  only the session tokens, in `.storage/core.config_entries`, which is plain
+  JSON, so treat Home Assistant backups as sensitive.
+- Polls gently and backs off when the cloud says no, so it doesn't use up
+  the account's daily request quota (see [Polling and rate limits](#polling-and-rate-limits)).
+- All requests go over verified HTTPS.
 
 ## Installation
 
-### Via HACS (custom repository)
-1. HACS -> Integrations -> ⋮ -> **Custom repositories**
+### HACS (as a custom repository)
+1. In HACS, open the ⋮ menu -> **Custom repositories**
 2. Add `https://github.com/m4dm4xcy/ha-thermann`, category **Integration**
 3. Search for "Thermann Smart", install, restart Home Assistant. HACS installs the latest [release](https://github.com/m4dm4xcy/ha-thermann/releases) and notifies you of new ones.
 
-### Manual
+### By hand
 Copy `custom_components/thermann/` into your `config/custom_components/` directory and restart Home Assistant.
 
 ## Setup
 
-Settings -> Devices & Services -> Add Integration -> "Thermann Smart".
-Enter your Thermann Control / MyThermowatt email and password.
+Go to Settings -> Devices & Services -> Add Integration, pick "Thermann
+Smart", and sign in with the email and password you use in the app.
 
-If setup fails with an auth error, expand "App version" in the form and set
-it to match your installed app's current version number (Thermowatt's
-backend has been observed to reject requests claiming an old app version).
+The form also has an "App version" field. Leave it alone unless sign-in
+fails: the cloud can refuse logins that claim an outdated app, so then set it
+to the version shown in your app's settings.
 
 ### A separate account for Home Assistant (recommended)
 
@@ -98,9 +99,9 @@ If your account was locked, wait until you can sign in to the app again before r
 
 ## Known limitations
 
-- Cloud-dependent: if Thermowatt's backend or your internet is down, this integration can't reach your heater (same as the official app).
-- The API was reverse-engineered from app traffic, not officially documented or supported by Thermowatt/Thermann. Endpoint or auth changes on their end can break this without notice - if that happens, check whether the app version bumped and update the `app_version` option first.
-- Not affiliated with or endorsed by Thermowatt, Thermann, Rheem, or Ariston.
+- It needs the internet: when Thermowatt's cloud or your connection is down, Home Assistant can't reach the heater, just like the app.
+- Thermowatt doesn't publish this API; the integration does what the app does. If Thermowatt changes it, things can stop working without warning. If sign-in starts failing after an app update, first set the new app version under **Reconfigure**.
+- An independent project: not made, supported or endorsed by Thermowatt, Thermann, Rheem or Ariston.
 
 ## Credits
 

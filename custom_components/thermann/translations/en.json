@@ -2,11 +2,11 @@
   "config": {
     "step": {
       "user": {
-        "title": "Connect your Thermowatt / Thermann Smart account",
+        "title": "Sign in to your Thermann / MyThermowatt account",
         "data": {
           "email": "Email",
           "password": "Password",
-          "app_version": "App version (advanced - only change if setup fails)"
+          "app_version": "App version (change only if sign-in fails)"
         }
       },
       "reauth_confirm": {
@@ -31,7 +31,7 @@
       }
     },
     "error": {
-      "invalid_auth": "Login failed. Check your email/password, or try updating the App version field to match the current Thermann Control / MyThermowatt app version.",
+      "invalid_auth": "Sign-in was refused. Check the email and password. If they are right, set App version to the version shown in your app and try again.",
       "unknown": "Unexpected error occurred while connecting.",
       "cannot_connect": "Could not reach the Thermowatt cloud. Try again later.",
       "rate_limited": "Thermowatt is rate limiting this account. Wait until you can sign in to the app again, then retry.",
@@ -46,7 +46,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "Thermann Smart settings",
+        "title": "Thermann Smart options",
         "data": {
           "element_kw": "Heating element power (kW)",
           "poll_interval": "Poll interval (seconds)"
