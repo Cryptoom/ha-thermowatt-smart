@@ -1,7 +1,6 @@
 """Water heater platform for Thermann Smart."""
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.water_heater import (
@@ -22,7 +21,6 @@ from .entity import ThermannEntity, as_float, as_int, decode_mode
 # Mode -> Cmd value with the on bit set (the inverse of decode_mode).
 MODE_CMD = {mode: family | CMD_ON_BIT for family, mode in CMD_FAMILIES.items()}
 
-_LOGGER = logging.getLogger(__name__)
 
 # Extra /status fields shown as attributes. Meanings confirmed against the
 # app where noted; the others are best guesses from observed values.
@@ -78,9 +76,9 @@ _COMPAT_BASES: tuple[type, ...] = () if NATIVE_TEMPERATURES else (_LegacyTempera
 
 
 class ThermowattWaterHeater(*_COMPAT_BASES, ThermannEntity, WaterHeaterEntity):
-    """Representation of one Thermowatt/Thermann Smart boiler."""
+    """The heater itself: water temperature, mode, and the manual setpoint."""
 
-    _attr_name = None
+    _attr_name = None  # takes the device name
     # Names for all five modes (translations/en.json). HA only translates its
     # own modes (off, eco); without this manual/auto/holiday show raw.
     _attr_translation_key = "heater"
@@ -90,7 +88,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermannEntity, WaterHeaterEntity):
         super().__init__(coordinator, serial, key=None)
         # Kept from earlier versions so existing entities keep their history.
         self._attr_unique_id = f"thermowatt_{serial}"
-        self._last_setpoint = DEFAULT_TEMP
+        self._manual_setpoint = DEFAULT_TEMP
 
     @property
     def native_temperature_unit(self) -> str:
@@ -150,7 +148,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermannEntity, WaterHeaterEntity):
         # restores it. Done here rather than in a property getter.
         setpoint = as_int(self.status.get("T_SetPoint"))
         if setpoint is not None:
-            self._last_setpoint = setpoint
+            self._manual_setpoint = setpoint
         super()._handle_coordinator_update()
 
     async def _async_send(self, func, *args) -> None:
@@ -182,7 +180,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermannEntity, WaterHeaterEntity):
         self.async_write_ha_state()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        temp = int(kwargs[ATTR_TEMPERATURE])
+        temp = round(float(kwargs[ATTR_TEMPERATURE]))
         if self.current_operation != "manual":
             # Automations and scripts can still call the service directly.
             raise ServiceValidationError(
@@ -195,13 +193,13 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermannEntity, WaterHeaterEntity):
                 f"({self.min_temp:g}-{self.max_temp:g} °C)"
             )
         await self._async_send(self.coordinator.client.set_temperature, self._serial, temp)
-        self._last_setpoint = temp
+        self._manual_setpoint = temp
         self._async_show_commanded(
             {"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(temp), "T_dsrd": str(temp)}
         )
 
     async def async_set_operation_mode(self, operation_mode: str) -> None:
-        setpoint = self._last_setpoint
+        setpoint = self._manual_setpoint
         await self._async_send(
             self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
         )
