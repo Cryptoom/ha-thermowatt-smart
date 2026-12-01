@@ -1,4 +1,4 @@
-"""Water heater platform for Thermann Smart."""
+"""Water heater platform for Thermowatt Smart."""
 from __future__ import annotations
 
 from typing import Any
@@ -16,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from . import ThermowattCoordinator
 from .api import ThermowattApiError
 from .const import CMD_FAMILIES, CMD_ON_BIT, DEFAULT_TEMP, DOMAIN, MAX_TEMP, MIN_TEMP, OPERATION_MODES
-from .entity import ThermannEntity, as_float, as_int, decode_mode
+from .entity import ThermowattEntity, as_float, as_int, decode_mode
 
 # Mode -> Cmd value with the on bit set (the inverse of decode_mode).
 MODE_CMD = {mode: family | CMD_ON_BIT for family, mode in CMD_FAMILIES.items()}
@@ -75,7 +75,7 @@ class _LegacyTemperatureNames:
 _COMPAT_BASES: tuple[type, ...] = () if NATIVE_TEMPERATURES else (_LegacyTemperatureNames,)
 
 
-class ThermowattWaterHeater(*_COMPAT_BASES, ThermannEntity, WaterHeaterEntity):
+class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity):
     """The heater itself: water temperature, mode, and the manual setpoint."""
 
     _attr_name = None  # takes the device name

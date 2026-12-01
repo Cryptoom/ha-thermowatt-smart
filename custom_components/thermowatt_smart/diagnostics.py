@@ -1,4 +1,4 @@
-"""Diagnostics download for Thermann Smart, with secrets removed."""
+"""Diagnostics download for Thermowatt Smart, with secrets removed."""
 from __future__ import annotations
 
 from typing import Any

@@ -1,4 +1,4 @@
-"""The Thermann Smart integration (Thermowatt-based smart electric water heaters)."""
+"""The Thermowatt Smart integration (Thermowatt-based smart electric water heaters)."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import ThermowattApiError, ThermowattAuthError, ThermowattClient, ThermowattRateLimitError
@@ -279,14 +279,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = coordinator
     remove_listener = entry.add_update_listener(_async_update_listener)
     entry.async_on_unload(remove_listener)
-
-    # 0.9.8-0.9.9 had "Scheduled temperature" / "Comfort temperature"
-    # numbers; they were removed in 0.9.10. Delete the leftovers instead of
-    # leaving them unavailable.
-    registry = er.async_get(hass)
-    for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
-        if reg_entry.domain == "number":
-            registry.async_remove(reg_entry.entity_id)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

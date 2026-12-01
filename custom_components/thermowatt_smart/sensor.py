@@ -1,4 +1,4 @@
-"""Sensor platform for Thermann Smart: temperatures, estimated energy, Wi-Fi signal."""
+"""Sensor platform for Thermowatt Smart: temperatures, estimated energy, Wi-Fi signal."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -28,7 +28,7 @@ from homeassistant.util import dt as dt_util
 from . import ThermowattCoordinator
 from .api import REQUEST_KINDS
 from .const import CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW, DOMAIN
-from .entity import ThermannEntity, as_float, as_int
+from .entity import ThermowattEntity, as_float, as_int
 
 # WaterHeaterSts bit 0: the element is heating.
 HEATING_BIT = 0x01
@@ -88,17 +88,17 @@ async def async_setup_entry(
     kw = entry.options.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
     new: list[SensorEntity] = []
     for serial in coordinator.devices:
-        new.extend(ThermannStatusSensor(coordinator, serial, desc) for desc in STATUS_SENSORS)
-        new.append(ThermannEnergySensor(coordinator, serial, kw))
+        new.extend(ThermowattStatusSensor(coordinator, serial, desc) for desc in STATUS_SENSORS)
+        new.append(ThermowattEnergySensor(coordinator, serial, kw))
     if coordinator.devices:
         # The request count belongs to the account, not a heater; it goes
         # on the first heater's device.
         first = next(iter(coordinator.devices))
-        new.append(ThermannApiRequestsSensor(coordinator, first))
+        new.append(ThermowattApiRequestsSensor(coordinator, first))
     async_add_entities(new)
 
 
-class ThermannStatusSensor(ThermannEntity, SensorEntity):
+class ThermowattStatusSensor(ThermowattEntity, SensorEntity):
     """One /status field (see STATUS_SENSORS)."""
 
     entity_description: StatusSensorDescription
@@ -116,7 +116,7 @@ class ThermannStatusSensor(ThermannEntity, SensorEntity):
         return desc.convert(self.status.get(desc.field))
 
 
-class ThermannApiRequestsSensor(ThermannEntity, SensorEntity):
+class ThermowattApiRequestsSensor(ThermowattEntity, SensorEntity):
     """Requests this integration sent to the Thermowatt cloud in the last 24 h.
 
     The account's daily quota (about 500, shared with the app) is the reason
@@ -154,7 +154,7 @@ class ThermannApiRequestsSensor(ThermannEntity, SensorEntity):
         return attrs
 
 
-class ThermannEnergySensor(ThermannEntity, RestoreSensor):
+class ThermowattEnergySensor(ThermowattEntity, RestoreSensor):
     """An energy estimate: element power x time the heater reports heating.
 
     No meter is involved. Between two successful polls, if the second one

@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "Sign in to your Thermann / MyThermowatt account",
+        "title": "Sign in to your MyThermowatt account",
         "data": {
           "email": "Email",
           "password": "Password",
@@ -10,7 +10,7 @@
         }
       },
       "reauth_confirm": {
-        "title": "Re-authenticate Thermowatt / Thermann Smart",
+        "title": "Re-authenticate Thermowatt Smart",
         "description": "Polling for {email} has stopped because the session could not be refreshed or the account is being rate limited. If you were locked out, wait until you can sign in to the app again before submitting. Your password is used for this login only and is not stored.",
         "data": {
           "password": "Password",
@@ -26,7 +26,7 @@
           "app_version": "App version (advanced - only change if login fails)"
         },
         "data_description": {
-          "email": "The heater must be shared with this account in the Thermann / MyThermowatt app."
+          "email": "The heater must be shared with this account in the MyThermowatt app (or your heater brand's version of it, such as Thermann Control)."
         }
       }
     },
@@ -46,14 +46,14 @@
   "options": {
     "step": {
       "init": {
-        "title": "Thermann Smart options",
+        "title": "Thermowatt Smart options",
         "data": {
           "element_kw": "Heating element power (kW)",
           "poll_interval": "Poll interval (seconds)"
         },
         "data_description": {
           "element_kw": "Used only to estimate energy use from heating time.",
-          "poll_interval": "240-3600. The account's daily request quota is about 500 and is shared with the Thermann app, so don't go lower. 300 or more is recommended."
+          "poll_interval": "240-3600. The account's daily request quota is about 500 and is shared with the app, so don't go lower. 300 or more is recommended."
         }
       }
     }
@@ -122,7 +122,7 @@
   "issues": {
     "rate_limited": {
       "title": "Thermowatt is limiting requests for this account",
-      "description": "The Thermowatt cloud refused requests because the account's request quota is used up (about 500 a day, shared with the Thermann app). Readings are paused and Home Assistant checks again {retry}; commands are refused until then. This notice clears itself when readings resume.\n\nIf it keeps happening, raise the poll interval under the integration's **Configure** (currently {interval} s) and close the Thermann app when you're not using it. The **API requests (24 h)** sensor shows how many requests Home Assistant sent."
+      "description": "The Thermowatt cloud refused requests because the account's request quota is used up (about 500 a day, shared with the app). Readings are paused and Home Assistant checks again {retry}; commands are refused until then. This notice clears itself when readings resume.\n\nIf it keeps happening, raise the poll interval under the integration's **Configure** (currently {interval} s) and close the app when you're not using it. The **API requests (24 h)** sensor shows how many requests Home Assistant sent."
     }
   }
 }

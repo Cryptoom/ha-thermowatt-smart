@@ -1,4 +1,4 @@
-"""Binary sensors for Thermann Smart: heating, fault, high ambient pause, anti-legionella, boost."""
+"""Binary sensors for Thermowatt Smart: heating, fault, high ambient pause, anti-legionella, boost."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThermowattCoordinator
 from .const import DOMAIN
-from .entity import ThermannEntity, as_int
+from .entity import ThermowattEntity, as_int
 
 # NonVolatileErrors bit 0x02 coincided with the app's "heating paused, high
 # ambient temperature" notice (observed by another project on firmware
@@ -71,12 +71,12 @@ async def async_setup_entry(
     coordinator: ThermowattCoordinator = hass.data[DOMAIN][entry.entry_id]
     sensors: list[BinarySensorEntity] = []
     for serial in coordinator.devices:
-        sensors.extend(ThermannFlagSensor(coordinator, serial, desc) for desc in FLAG_SENSORS)
-        sensors.append(ThermannFaultBinarySensor(coordinator, serial))
+        sensors.extend(ThermowattFlagSensor(coordinator, serial, desc) for desc in FLAG_SENSORS)
+        sensors.append(ThermowattFaultBinarySensor(coordinator, serial))
     async_add_entities(sensors)
 
 
-class ThermannFlagSensor(ThermannEntity, BinarySensorEntity):
+class ThermowattFlagSensor(ThermowattEntity, BinarySensorEntity):
     """One bit of a /status bit field (see FLAG_SENSORS)."""
 
     entity_description: FlagDescription
@@ -100,7 +100,7 @@ class ThermannFlagSensor(ThermannEntity, BinarySensorEntity):
         return {name: self._field()} if name else None
 
 
-class ThermannFaultBinarySensor(ThermannEntity, BinarySensorEntity):
+class ThermowattFaultBinarySensor(ThermowattEntity, BinarySensorEntity):
     """On when the heater reports an error code (except the high-ambient pause)."""
 
     _attr_translation_key = "fault"

@@ -1,8 +1,8 @@
-# Thermann Smart for Home Assistant
+# Thermowatt Smart for Home Assistant
 
-Control and monitor Wi-Fi water heaters built on Thermowatt's electronics,
-such as the **Thermann Smart Electric** sold in Australia, from Home
-Assistant. The integration uses the same cloud service as the MyThermowatt /
+Control and monitor Wi-Fi water heaters built on Thermowatt's smart
+electronics, such as the **Thermann Smart Electric** sold in Australia, from
+Home Assistant. The integration uses the same cloud service as the MyThermowatt /
 Thermann Control app, so nothing else needs installing: no add-on, no MQTT
 broker.
 
@@ -18,15 +18,33 @@ broker.
 
 ### HACS (as a custom repository)
 1. In HACS, open the ⋮ menu -> **Custom repositories**
-2. Add `https://github.com/m4dm4xcy/ha-thermann`, category **Integration**
-3. Search for "Thermann Smart", install, restart Home Assistant. HACS installs the latest [release](https://github.com/m4dm4xcy/ha-thermann/releases) and notifies you of new ones.
+2. Add `https://github.com/m4dm4xcy/ha-thermowatt-smart`, category **Integration**
+3. Search for "Thermowatt Smart", install, restart Home Assistant. HACS installs the latest [release](https://github.com/m4dm4xcy/ha-thermowatt-smart/releases) and notifies you of new ones.
 
 ### By hand
-Copy `custom_components/thermann/` into your `config/custom_components/` directory and restart Home Assistant.
+Copy `custom_components/thermowatt_smart/` into your `config/custom_components/` directory and restart Home Assistant.
+
+## Upgrading from "Thermann Smart" (0.9.x)
+
+Version 0.10.0 renamed the integration to **Thermowatt Smart** (domain
+`thermowatt_smart`, repository `ha-thermowatt-smart`), because it works with
+any heater on Thermowatt's cloud, not just Thermann's. Home Assistant sees it
+as a new integration, so move over once:
+
+1. Settings -> Devices & Services -> Thermann Smart -> the three dots ->
+   **Delete**.
+2. Remove the old repository from HACS (or delete
+   `config/custom_components/thermann/`) and restart Home Assistant.
+3. Install Thermowatt Smart as above and set it up again.
+
+The entities normally come back with the same IDs (they follow the heater's
+name), so dashboards, automations and the Energy dashboard's history should
+carry on. The energy sensor's own total starts again from zero, and settings
+under **Configure** go back to their defaults.
 
 ## Setup
 
-Go to Settings -> Devices & Services -> Add Integration, pick "Thermann
+Go to Settings -> Devices & Services -> Add Integration, pick "Thermowatt
 Smart", and sign in with the email and password you use in the app.
 
 The form also has an "App version" field. Leave it alone unless sign-in
@@ -42,7 +60,7 @@ daily request quota.
 
 1. Create a second account in the app and share the heater with it. Sign in
    with it once and check it can change the mode and temperature.
-2. In Home Assistant: Settings -> Devices & Services -> Thermann Smart ->
+2. In Home Assistant: Settings -> Devices & Services -> Thermowatt Smart ->
    the three dots -> **Reconfigure**, then sign in with the new account.
 
 Reconfigure keeps everything: entities, names, areas, settings and the
@@ -82,7 +100,7 @@ Everything comes from one `/status` request per heater per poll; extra entities 
 
 ## Polling and rate limits
 
-Thermowatt's cloud has an undocumented **daily request quota** per account, shared with the Thermann app. Other projects measured a "Daily request limit exceeded" rejection after about **470 requests in a day**, and repeated rejections at 60 s polling (~1,500 requests a day). This integration:
+Thermowatt's cloud has an undocumented **daily request quota** per account, shared with the app. Other projects measured a "Daily request limit exceeded" rejection after about **470 requests in a day**, and repeated rejections at 60 s polling (~1,500 requests a day). This integration:
 
 - Polls `/status` once per heater every **300 s (5 min)** by default: about 290 requests a day plus token refreshes, leaving room for the app. Configurable under Configure, **240-3600 s**; a value saved by an older version below 240 s is raised to 240 s, and the Configure form starts at 240 s. Recommended: 300 s or more. If the form shows old text such as "30-3600", refresh the browser page.
 - Recognises quota exhaustion however the API reports it: HTTP 429, or the more common HTTP 200 reply `{"success": false, "error": "Daily request limit exceeded"}`. Any other `success: false` reply counts as a failure too, never as a reading or a successful command.
@@ -110,10 +128,10 @@ This project builds on:
 - [waterheater-dev/ha-thermowatt-heater](https://github.com/waterheater-dev/ha-thermowatt-heater) - the original Home Assistant add-on that reverse-engineered the Thermowatt cloud API.
 - [MitchellSaunders/ha-thermann](https://github.com/MitchellSaunders/ha-thermann) - the port of that add-on to a native integration, which this repository was forked from.
 
-Since then it has been rewritten from the ground up (version 0.9.11), with rate-limit-safe polling and login handling, no stored password, re-authentication, device-reported limits, fault and diagnostic sensors, and Home Assistant 2026.11 support. Report problems in [this repository's issues](https://github.com/m4dm4xcy/ha-thermann/issues), not upstream.
+Since then it has been rewritten from the ground up (version 0.9.11), with rate-limit-safe polling and login handling, no stored password, re-authentication, device-reported limits, fault and diagnostic sensors, and Home Assistant 2026.11 support. Report problems in [this repository's issues](https://github.com/m4dm4xcy/ha-thermowatt-smart/issues), not upstream.
 
 Thermowatt and its logo are trademarks of Thermowatt S.p.A., used only to identify the heaters this integration works with. This is an independent project, not made or endorsed by Thermowatt.
 
 ## License
 
-[MIT](LICENSE), for the code and documentation in this repository, which were rewritten for version 0.9.11. The Thermowatt logo in `custom_components/thermann/brand/` is Thermowatt's trademark and is not covered by the licence.
+[MIT](LICENSE), for the code and documentation in this repository, which were rewritten for version 0.9.11. The Thermowatt logo in `custom_components/thermowatt_smart/brand/` is Thermowatt's trademark and is not covered by the licence.

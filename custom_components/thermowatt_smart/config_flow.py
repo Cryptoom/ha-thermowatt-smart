@@ -1,4 +1,4 @@
-"""Config flow for Thermann Smart."""
+"""Config flow for Thermowatt Smart."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -81,7 +81,7 @@ def _error_key(err: Exception) -> str:
     return "unknown"
 
 
-class ThermannConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Adding an account, signing in again, and switching accounts."""
 
     VERSION = 1  # entry data layout; bump only with a migration
@@ -101,8 +101,8 @@ class ThermannConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> ThermannOptionsFlow:
-        return ThermannOptionsFlow()
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> ThermowattOptionsFlow:
+        return ThermowattOptionsFlow()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         """Add an account: one login, and its session is kept for setup."""
@@ -230,7 +230,7 @@ class ThermannConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
-class ThermannOptionsFlow(config_entries.OptionsFlow):
+class ThermowattOptionsFlow(config_entries.OptionsFlow):
     """Element power rating (energy estimate) and poll interval."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):

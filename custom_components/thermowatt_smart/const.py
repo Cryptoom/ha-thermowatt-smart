@@ -1,7 +1,7 @@
-"""Shared names and numbers for the Thermann Smart integration."""
+"""Shared names and numbers for the Thermowatt Smart integration."""
 from typing import Final
 
-DOMAIN: Final = "thermann"
+DOMAIN: Final = "thermowatt_smart"
 
 # The cloud service and the key every copy of the MyThermowatt app sends on
 # login and token refresh. It identifies the app, not a user, so it isn't a

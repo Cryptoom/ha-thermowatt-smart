@@ -1,0 +1,13 @@
+{
+  "domain": "thermowatt_smart",
+  "name": "Thermowatt Smart",
+  "codeowners": [
+    "@m4dm4xcy"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/m4dm4xcy/ha-thermowatt-smart",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/m4dm4xcy/ha-thermowatt-smart/issues",
+  "requirements": [],
+  "version": "0.10.0"
+}

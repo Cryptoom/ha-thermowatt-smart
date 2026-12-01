@@ -1,4 +1,4 @@
-"""Base entity shared by all Thermann Smart platforms."""
+"""Base entity shared by all Thermowatt Smart platforms."""
 from __future__ import annotations
 
 from typing import Any
@@ -49,14 +49,14 @@ def _heater_device(coordinator: ThermowattCoordinator, serial: str) -> DeviceInf
         serial_number=serial,
         identifiers={(DOMAIN, serial)},  # keyed by serial: never change it
         manufacturer="Thermowatt",
-        model="Thermann Smart Electric",
+        model="Smart water heater",
         model_id=coordinator.device_types.get(serial),
         sw_version=reading.get("Tmec_SW_Version"),
         hw_version=None if not wifi else f"Wi-Fi module {wifi}",
     )
 
 
-class ThermannEntity(CoordinatorEntity[ThermowattCoordinator]):
+class ThermowattEntity(CoordinatorEntity[ThermowattCoordinator]):
     """One entity of one heater. Status comes from the shared /status poll."""
 
     _attr_has_entity_name = True
@@ -65,7 +65,7 @@ class ThermannEntity(CoordinatorEntity[ThermowattCoordinator]):
         super().__init__(coordinator)
         self._serial = serial
         if key is not None:
-            self._attr_unique_id = f"thermann_{serial}_{key}"
+            self._attr_unique_id = f"thermowatt_{serial}_{key}"
         self._attr_device_info = _heater_device(coordinator, serial)
 
     @property
