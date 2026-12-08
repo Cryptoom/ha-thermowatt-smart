@@ -15,7 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThermowattCoordinator
 from .api import ThermowattApiError
-from .const import CMD_FAMILIES, CMD_ON_BIT, DEFAULT_TEMP, DOMAIN, MAX_TEMP, MIN_TEMP, OPERATION_MODES
+from .const import CMD_FAMILIES, CMD_ON_BIT, DOMAIN, MAX_TEMP, MIN_TEMP, OPERATION_MODES
 from .entity import ThermowattEntity, as_float, as_int, decode_mode
 
 # Mode -> Cmd value with the on bit set (the inverse of decode_mode).
@@ -88,7 +88,9 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         super().__init__(coordinator, serial, key=None)
         # Kept from earlier versions so existing entities keep their history.
         self._attr_unique_id = f"thermowatt_{serial}"
-        self._manual_setpoint = DEFAULT_TEMP
+        # The heater's own manual setpoint from the reading setup already
+        # fetched; None if it hasn't reported one (never a guessed value).
+        self._manual_setpoint: int | None = as_int(self.status.get("T_SetPoint"))
 
     @property
     def native_temperature_unit(self) -> str:
@@ -200,6 +202,13 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
 
     async def async_set_operation_mode(self, operation_mode: str) -> None:
         setpoint = self._manual_setpoint
+        if operation_mode == "manual" and setpoint is None:
+            # Manual needs a temperature; don't send a made-up one.
+            raise ServiceValidationError(
+                "The heater hasn't reported its manual setpoint yet, so manual "
+                "mode can't be chosen here. Wait for the next status update or "
+                "switch to manual in the app."
+            )
         await self._async_send(
             self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
         )

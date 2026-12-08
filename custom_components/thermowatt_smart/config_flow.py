@@ -10,6 +10,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .api import ThermowattApiError, ThermowattAuthError, ThermowattClient, ThermowattRateLimitError
 from .const import (
@@ -28,17 +29,22 @@ from .const import (
     MIN_POLL_INTERVAL,
 )
 
+# Masked input, so the password isn't shown while it is typed.
+_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+
+
 def _account_schema(*, email: str | None = None, ask_email: bool = True,
                     app_version: str = DEFAULT_APP_VERSION) -> vol.Schema:
     """The sign-in form: email (unless it is fixed), password, app version.
 
-    The password field never gets a default: it is typed every time.
+    The password field is masked and never gets a default: it is typed
+    every time.
     """
     fields: dict[Any, Any] = {}
     if ask_email:
         key = vol.Required(CONF_EMAIL) if email is None else vol.Required(CONF_EMAIL, default=email)
         fields[key] = str
-    fields[vol.Required(CONF_PASSWORD)] = str
+    fields[vol.Required(CONF_PASSWORD)] = _PASSWORD_SELECTOR
     fields[vol.Optional(CONF_APP_VERSION, default=app_version)] = str
     return vol.Schema(fields)
 

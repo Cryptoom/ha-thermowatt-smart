@@ -76,6 +76,7 @@ One device per heater on your account, with:
 - Operation modes: Off, Eco, Manual, Auto, Holiday (`off`, `eco`, `manual`, `auto`, `holiday` in automations). "Off" is recognised whichever mode the heater was turned off from.
 - Target temperature shows what the heater is aiming for **right now**: your setpoint in manual; in auto, the schedule temperature during scheduled hours and the "T comfort auto" temperature outside them
 - The temperature control is only offered in **manual** mode. The Thermowatt API sets the temperature through manual mode, so changing it in any other mode would also switch the heater to manual and off its schedule. To change it, switch to manual first. The auto schedule and its temperatures are changed in the app.
+- Switching to manual uses the manual setpoint the heater itself reports. If it hasn't reported one, the switch is refused rather than sending a guessed temperature; switch in the app instead or try again after the next update.
 - Mode and temperature changes show in Home Assistant as soon as the heater's cloud accepts them; the next poll then shows what the heater actually reports. In eco, auto and holiday the target temperature updates at that poll, because it comes from the heater.
 - Attributes: `desired_temperature` (current target), `manual_setpoint`, `scheduled_temperature` (auto, during scheduled hours; called `schedule_comfort_temperature` before 0.9.10), `boost_temperature`, `time_remaining`, `frost_protection_temperature`, `demand_response_status`
 

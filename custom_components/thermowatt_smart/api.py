@@ -350,15 +350,18 @@ class ThermowattClient:
         """Manual mode at this temperature (the only way the API sets one)."""
         self._request("POST", "/manual", serial=serial, json={"T_SetPoint": temp_c})
 
-    def set_mode(self, serial: str, mode: str, current_setpoint: int = 60) -> None:
+    def set_mode(self, serial: str, mode: str, current_setpoint: int | None = None) -> None:
         """Switch modes the way the app's mode buttons do.
 
-        Manual needs a temperature, so it gets the last manual setpoint.
+        Manual needs a temperature, so it gets the last manual setpoint;
+        without one it is refused rather than guessed.
         Holiday needs an end date; it is set 30 days ahead and the heater
         stays in holiday until another mode is chosen. The others are bare
         POSTs (the app sends them with an empty text body).
         """
         if mode == "manual":
+            if current_setpoint is None:
+                raise ValueError("Manual mode needs a setpoint")
             self.set_temperature(serial, current_setpoint)
             return
         if mode == "holiday":
