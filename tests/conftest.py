@@ -9,12 +9,14 @@ not a test of Home Assistant itself.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import enum
 import importlib
 import importlib.util
 import pathlib
 import sys
 import types
+import zoneinfo
 
 import pytest
 
@@ -215,6 +217,20 @@ class _Selector:
         pass
 
 
+class _Platform_:
+    """Stand-in for the current entity platform: remembers the services registered on it."""
+
+    registered: list = []
+
+    @classmethod
+    def async_register_entity_service(cls, name, schema, func, **kwargs) -> None:
+        cls.registered.append((name, schema, func))
+
+    @classmethod
+    def async_get_current_platform(cls):
+        return cls
+
+
 def _install_stand_ins() -> None:
     if PKG in sys.modules:
         return
@@ -264,7 +280,16 @@ def _install_stand_ins() -> None:
         ServiceValidationError=_ServiceValidationError,
     )
     helpers = _module("homeassistant.helpers")
-    _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
+    helpers.entity_platform = _module(
+        "homeassistant.helpers.entity_platform",
+        AddEntitiesCallback=object,
+        async_get_current_platform=_Platform_.async_get_current_platform,
+    )
+    util = _module("homeassistant.util")
+    util.dt = _module(
+        "homeassistant.util.dt",
+        now=lambda: datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Nicosia")),
+    )
     _module("homeassistant.helpers.device_registry", DeviceInfo=dict)
     _module(
         "homeassistant.helpers.update_coordinator",
@@ -309,7 +334,8 @@ def ha():
     _install_stand_ins()
     _Issues.open.clear()
     _Timers.pending.clear()
-    return types.SimpleNamespace(issues=_Issues.open, timers=_Timers.pending)
+    _Platform_.registered.clear()
+    return types.SimpleNamespace(issues=_Issues.open, timers=_Timers.pending, services=_Platform_.registered)
 
 
 @pytest.fixture(scope="session")

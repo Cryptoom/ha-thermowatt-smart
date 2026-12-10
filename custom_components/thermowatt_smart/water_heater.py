@@ -1,8 +1,10 @@
 """Water heater platform for Thermowatt Smart."""
 from __future__ import annotations
 
+import datetime
 from typing import Any
 
+import voluptuous as vol
 from homeassistant.components.water_heater import (
     WaterHeaterEntity,
     WaterHeaterEntityFeature,
@@ -11,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThermowattCoordinator
@@ -25,6 +28,7 @@ from .const import (
     OPERATION_MODES,
 )
 from .entity import ThermowattEntity, as_float, as_int, decode_mode
+from .schedule import HolidayError, resolve_holiday_end
 
 # Mode -> Cmd value with the on bit set (the inverse of decode_mode).
 MODE_CMD = {mode: family | CMD_ON_BIT for family, mode in CMD_FAMILIES.items()}
@@ -49,11 +53,19 @@ EXTRA_ATTRIBUTES = {
 }
 
 
+SERVICE_SET_HOLIDAY = "set_holiday"
+# A date, a datetime or an ISO string: what the date and datetime selectors and
+# YAML give. A time of day is dropped (the cloud takes whole days).
+SET_HOLIDAY_SCHEMA = {vol.Required("end"): vol.Any(datetime.datetime, datetime.date, str)}
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: ThermowattCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(ThermowattWaterHeater(coordinator, serial) for serial in coordinator.devices)
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(SERVICE_SET_HOLIDAY, SET_HOLIDAY_SCHEMA, "async_set_holiday")
 
 
 # Home Assistant 2026.11 renamed the water heater temperature properties to
@@ -156,11 +168,16 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {
+        attributes: dict[str, Any] = {
             name: as_float(self.status.get(field))
             for name, field in EXTRA_ATTRIBUTES.items()
             if self.status.get(field) is not None
         }
+        # The cloud doesn't report where a holiday ends: this is the date sent
+        # from here, shown while the heater is on holiday and it hasn't passed.
+        if self.current_operation == "holiday" and (end := self.coordinator.holiday_end_for(self._serial)):
+            attributes["holiday_until"] = end.isoformat()
+        return attributes
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -252,6 +269,10 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         await self._async_send(
             operation_mode, self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
         )
+        if operation_mode == "holiday":
+            self.coordinator.holiday_until[self._serial] = self.coordinator.default_holiday_end()
+        else:
+            self.coordinator.holiday_until.pop(self._serial, None)
         if operation_mode == "manual":
             self._async_show_commanded(
                 {"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(setpoint), "T_dsrd": str(setpoint)}
@@ -266,3 +287,18 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             cmd = as_int(self.status.get("Cmd"))
             if cmd is not None and (cmd & ~CMD_ON_BIT) in CMD_FAMILIES:
                 self._async_show_commanded({"Cmd": str(cmd & ~CMD_ON_BIT)})
+
+    async def async_set_holiday(self, end: Any) -> None:
+        """Holiday until a date (service `thermowatt_smart.set_holiday`).
+
+        Goes through the same quota guard as the mode picker: it is refused at
+        the soft and the hard lock. The heater returns to its schedule itself
+        after the end date; "auto" ends it early.
+        """
+        try:
+            end_date = resolve_holiday_end(end, self.coordinator.client.today())
+        except HolidayError as err:
+            raise ServiceValidationError(str(err)) from err
+        await self._async_send("holiday", self.coordinator.client.set_holiday, self._serial, end_date)
+        self.coordinator.holiday_until[self._serial] = end_date
+        self._async_show_commanded({"Cmd": str(MODE_CMD["holiday"])})

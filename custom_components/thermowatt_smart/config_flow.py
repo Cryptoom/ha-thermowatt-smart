@@ -19,6 +19,7 @@ from .const import (
     CONF_DEVICE_UUID,
     CONF_DEVICES,
     CONF_ELEMENT_KW,
+    CONF_HOLIDAY_DAYS,
     CONF_MAX_SETPOINT,
     CONF_POLL_INTERVAL,
     CONF_QUOTA_HARD,
@@ -27,12 +28,15 @@ from .const import (
     CONF_REFRESH_TOKEN,
     DEFAULT_APP_VERSION,
     DEFAULT_ELEMENT_KW,
+    DEFAULT_HOLIDAY_DAYS,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_QUOTA_HARD,
     DEFAULT_QUOTA_SOFT,
     DEFAULT_QUOTA_WARN,
     DOMAIN,
+    MAX_HOLIDAY_DAYS,
     MAX_POLL_INTERVAL,
+    MIN_HOLIDAY_DAYS,
     MIN_POLL_INTERVAL,
     MIN_QUOTA_HARD,
     MIN_TEMP,
@@ -261,8 +265,15 @@ class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
+def _whole_number(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class ThermowattOptionsFlow(config_entries.OptionsFlow):
-    """Element power rating, poll interval, manual setpoint cap, request quota steps."""
+    """Element power rating, poll interval, manual setpoint cap, holiday length, request quota steps."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         """One form; saving it reloads the entry through its update listener."""
@@ -287,6 +298,10 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
         # interval actually in use so it can be saved unchanged.
         interval = max(current.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL), MIN_POLL_INTERVAL)
         interval_range = vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)
+        holiday_days = min(
+            max(_whole_number(current.get(CONF_HOLIDAY_DAYS), DEFAULT_HOLIDAY_DAYS), MIN_HOLIDAY_DAYS),
+            MAX_HOLIDAY_DAYS,
+        )
         cap = current.get(CONF_MAX_SETPOINT)
         shown_cap = None if cap is None else {"suggested_value": cap}
         count = vol.All(vol.Coerce(int), vol.Range(min=1))
@@ -298,6 +313,9 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
             # of the saved options, which removes the cap again.
             vol.Optional(CONF_MAX_SETPOINT, description=shown_cap): vol.All(
                 vol.Coerce(int), vol.Range(min=MIN_TEMP)
+            ),
+            vol.Required(CONF_HOLIDAY_DAYS, default=holiday_days): vol.All(
+                vol.Coerce(int), vol.Range(min=MIN_HOLIDAY_DAYS, max=MAX_HOLIDAY_DAYS)
             ),
             vol.Required(CONF_QUOTA_WARN, default=current.get(CONF_QUOTA_WARN, DEFAULT_QUOTA_WARN)): count,
             vol.Required(CONF_QUOTA_SOFT, default=current.get(CONF_QUOTA_SOFT, DEFAULT_QUOTA_SOFT)): count,

@@ -14,7 +14,7 @@ import datetime as dt
 import re
 from typing import Any
 
-from .const import MAX_TEMP, MIN_TEMP
+from .const import MAX_HOLIDAY_DAYS, MAX_TEMP, MIN_TEMP
 
 DAY_KEYS = tuple(f"DayPrg_{index}" for index in range(7))
 DAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -136,3 +136,33 @@ class ScheduleState:
     error: str | None = None
     next_try: float = 0.0  # earliest epoch time of the next automatic read
     mismatch: bool = False  # the confirm read after a write did not show what was written
+
+
+class HolidayError(ValueError):
+    """The holiday end date is not usable."""
+
+
+def resolve_holiday_end(value: Any, today: dt.date, max_days: int = MAX_HOLIDAY_DAYS) -> dt.date:
+    """The date a holiday ends, from a date, a datetime or an ISO string; HolidayError otherwise.
+
+    The cloud takes whole days, so a time of day is dropped. The end must be
+    after `today` (a holiday that ends today is no holiday) and at most
+    `max_days` ahead, so a typo like the wrong year cannot park the heater.
+    """
+    if isinstance(value, dt.datetime):
+        end = value.date()
+    elif isinstance(value, dt.date):
+        end = value
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            end = dt.date.fromisoformat(text) if len(text) == 10 else dt.datetime.fromisoformat(text).date()
+        except ValueError as err:
+            raise HolidayError(f"{value!r} is not a date (use YYYY-MM-DD)") from err
+    else:
+        raise HolidayError(f"{value!r} is not a date (use YYYY-MM-DD)")
+    if end <= today:
+        raise HolidayError(f"The holiday must end after today ({today.isoformat()}), not on {end.isoformat()}")
+    if end > today + dt.timedelta(days=max_days):
+        raise HolidayError(f"The holiday can last at most {max_days} days (until {(today + dt.timedelta(days=max_days)).isoformat()})")
+    return end

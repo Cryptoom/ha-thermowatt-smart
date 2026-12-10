@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 
 import pytest
 import voluptuous as vol
@@ -43,9 +44,16 @@ class Coordinator:
         self.client = client
         self.config_entry = Entry(options)
         self.expected: list[tuple] = []
+        self.holiday_until: dict = {}
 
     def command_refusal(self, command):
         return None
+
+    def default_holiday_end(self):
+        return datetime.date(2026, 12, 24)
+
+    def holiday_end_for(self, serial):
+        return self.holiday_until.get(serial)
 
     def send_command(self, command, func, *args):
         func(*args)

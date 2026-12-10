@@ -62,7 +62,16 @@ def build(integration, cloud: Cloud, *, options=None, status=None):
     )
     coordinator.data = {SERIAL: dict(STATUS if status is None else status)}
     coordinator._local_now = lambda: dt.datetime(2026, 12, 10, 14, 48, tzinfo=NICOSIA)  # a Thursday
+    client.today = lambda: dt.date(2026, 12, 10)
     return coordinator, client
+
+
+def heater(integration, cloud: Cloud, *, options=None, status=None):
+    """The real water heater entity on the real coordinator, and the cloud it talks to."""
+    coordinator, client = build(integration, cloud, options=options, status=status)
+    entity = load_full("water_heater").ThermowattWaterHeater(coordinator, SERIAL)
+    entity.hass = Hass()
+    return entity, cloud
 
 
 def fill(client, count: int, age: float = 10.0) -> None:

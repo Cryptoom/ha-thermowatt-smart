@@ -1,0 +1,11 @@
+set_holiday:
+  target:
+    entity:
+      integration: thermowatt_smart
+      domain: water_heater
+  fields:
+    end:
+      required: true
+      example: "2026-12-24"
+      selector:
+        date:

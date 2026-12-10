@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Callable
+import datetime
 from datetime import timedelta
 import functools
 import logging
@@ -22,6 +23,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import (
     ThermowattApiError,
@@ -35,12 +37,16 @@ from .const import (
     CONF_APP_VERSION,
     CONF_DEVICE_UUID,
     CONF_DEVICES,
+    CONF_HOLIDAY_DAYS,
     CONF_POLL_INTERVAL,
     CONF_REFRESH_TOKEN,
     CONFIRM_POLL_DELAY,
+    DEFAULT_HOLIDAY_DAYS,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
     MAX_BACKOFF_INTERVAL,
+    MAX_HOLIDAY_DAYS,
+    MIN_HOLIDAY_DAYS,
     MIN_POLL_INTERVAL,
     MIN_QUOTA_PAUSE,
     QUOTA_BACKOFF_INTERVAL,
@@ -113,6 +119,15 @@ async def async_restore_request_log(store: Store, client: ThermowattClient) -> N
         )
 
 
+def _holiday_days(options) -> int:
+    """The saved length of a holiday set from the mode picker, kept inside its limits."""
+    try:
+        days = int(options.get(CONF_HOLIDAY_DAYS, DEFAULT_HOLIDAY_DAYS))
+    except (TypeError, ValueError):
+        return DEFAULT_HOLIDAY_DAYS
+    return min(max(days, MIN_HOLIDAY_DAYS), MAX_HOLIDAY_DAYS)
+
+
 def _same_value(left: object, right: object) -> bool:
     """The API sends numbers as strings ("55", "55.0"); compare as numbers when possible."""
     try:
@@ -175,6 +190,13 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._next_probe: float | None = None
         # Commands re-check the limit under this lock right before they send.
         self._command_lock = threading.Lock()
+        # "Holiday" mode: how far ahead the mode picker sets it, and what today is
+        # in Home Assistant's time zone (the client has no idea of either).
+        client.holiday_days = _holiday_days(entry.options)
+        client.today = lambda: dt_util.now().date()
+        # Where the heater is on holiday until, as sent from here. The cloud
+        # doesn't report it, so a holiday set in the app (or before a restart) is unknown.
+        self.holiday_until: dict[str, datetime.date] = {}
         # The weekly plan of each heater, and the timer of its pending confirm read.
         self.schedules: dict[str, ScheduleState] = {serial: ScheduleState() for serial in self.devices}
         self._schedule_confirms: dict[str, object] = {}
@@ -352,6 +374,17 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._next_probe = now + QUOTA_PROBE_INTERVAL
         return True
 
+    # ------------------------------------------------------------------ holiday
+
+    def default_holiday_end(self) -> datetime.date:
+        """The end date the "holiday" operation mode sends: today plus the configured days."""
+        return self.client.today() + timedelta(days=self.client.holiday_days)
+
+    def holiday_end_for(self, serial: str) -> datetime.date | None:
+        """Where this heater's holiday ends, if it was set from here and has not ended yet."""
+        end = self.holiday_until.get(serial)
+        return end if end is not None and end >= self.client.today() else None
+
     # ------------------------------------------------------------------ weekly schedule
 
     def _guarded(self, command: str, func, *args):
@@ -431,8 +464,6 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     def _local_now(self):
         """Now in Home Assistant's time zone (overridden in tests)."""
-        from homeassistant.util import dt as dt_util
-
         return dt_util.now()
 
     async def async_write_plan(

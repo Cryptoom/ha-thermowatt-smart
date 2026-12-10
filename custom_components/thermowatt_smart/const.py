@@ -105,3 +105,12 @@ DEFAULT_ELEMENT_KW: Final = 3.6
 # Each read is one counted request (kind "schedule").
 SCHEDULE_REFRESH_INTERVAL: Final = 6 * 3600
 SCHEDULE_RETRY_INTERVAL: Final = 1800
+
+# Holiday ("away") mode. Choosing the "holiday" operation mode sets it for this
+# many days (options flow); the set_holiday service takes an end date, at most
+# MAX_HOLIDAY_DAYS ahead. The heater returns to its schedule on its own after
+# the end date. The cloud only takes whole days.
+CONF_HOLIDAY_DAYS: Final = "holiday_days"
+DEFAULT_HOLIDAY_DAYS: Final = 14
+MIN_HOLIDAY_DAYS: Final = 1
+MAX_HOLIDAY_DAYS: Final = 60

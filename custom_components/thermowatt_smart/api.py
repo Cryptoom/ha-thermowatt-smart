@@ -38,7 +38,7 @@ from typing import Any, Callable
 
 import requests
 
-from .const import API_KEY, BASE_URL
+from .const import API_KEY, BASE_URL, DEFAULT_HOLIDAY_DAYS
 from .schedule import validate_payload
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,7 +46,6 @@ _LOGGER = logging.getLogger(__name__)
 _TIMEOUT = 15
 # Modes switched with a bodyless POST; manual and holiday carry a body.
 _BARE_MODE_ENDPOINTS = {"eco": "/eco", "auto": "/auto", "off": "/off"}
-_HOLIDAY_DAYS = 30
 # How the app identifies itself; the version is added per client.
 _APP_IDENTITY = {"app": "MyThermowatt", "platform": "iOS", "lang": "en"}
 
@@ -196,6 +195,10 @@ class ThermowattClient:
         # owner can save the log. Must not raise into the request; if it does
         # the error is only logged.
         self.on_request: Callable[[], None] | None = None
+        # How far ahead the "holiday" operation mode ends, and what "today" is
+        # (the coordinator sets both: Home Assistant's own time zone, the options).
+        self.holiday_days: int = DEFAULT_HOLIDAY_DAYS
+        self.today: Callable[[], datetime.date] = datetime.date.today
 
     # ------------------------------------------------------------------ tokens
 
@@ -470,13 +473,17 @@ class ThermowattClient:
         """Manual mode at this temperature (the only way the API sets one)."""
         self._request("POST", "/manual", serial=serial, json={"T_SetPoint": temp_c})
 
+    def set_holiday(self, serial: str, end_date: datetime.date) -> None:
+        """Holiday mode until this date (whole days; the app sends the date as YYYY-MM-DD)."""
+        self._request("POST", "/holiday", serial=serial, json={"end_date": end_date.isoformat()})
+
     def set_mode(self, serial: str, mode: str, current_setpoint: int | None = None) -> None:
         """Switch modes the way the app's mode buttons do.
 
         Manual needs a temperature, so it gets the last manual setpoint;
         without one it is refused rather than guessed.
-        Holiday needs an end date; it is set 30 days ahead and the heater
-        stays in holiday until another mode is chosen. The others are bare
+        Holiday needs an end date; it is set `holiday_days` ahead (the
+        heater returns to its schedule then). The others are bare
         POSTs (the app sends them with an empty text body).
         """
         if mode == "manual":
@@ -485,8 +492,7 @@ class ThermowattClient:
             self.set_temperature(serial, current_setpoint)
             return
         if mode == "holiday":
-            ends = datetime.date.today() + datetime.timedelta(days=_HOLIDAY_DAYS)
-            self._request("POST", "/holiday", serial=serial, json={"end_date": ends.isoformat()})
+            self.set_holiday(serial, self.today() + datetime.timedelta(days=self.holiday_days))
             return
         if mode not in _BARE_MODE_ENDPOINTS:
             raise ValueError(f"Not a Thermowatt mode: {mode!r}")
