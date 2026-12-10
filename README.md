@@ -67,6 +67,8 @@ Reconfigure keeps everything: entities, names, areas, settings and the
 energy total. It refuses an account that doesn't have the heater. You can
 also use it to enter a new password for the same account.
 
+If you reconfigure to a different account, the 24 hour request count of the old one stays in the log until it ages out. That is conservative (it can only lock earlier, never later).
+
 ## What you get
 
 One device per heater on your account, with:
@@ -105,7 +107,7 @@ Everything comes from one `/status` request per heater per poll; extra entities 
 
 Thermowatt's cloud has an undocumented **daily request quota**, shared with the phone app. Whether it is counted per account or per device is not known (two accounts can see the same heater), so the numbers below are conservative and account-wide. Other projects measured a "Daily request limit exceeded" rejection after about **470 requests in a day**, and repeated rejections at 60 s polling (~1,500 requests a day). This integration:
 
-- Polls `/status` once per heater every **300 s (5 min)** by default: about 290 requests a day plus token refreshes, leaving room for the app. Configurable under Configure, **240-3600 s**; a value saved by an older version below 240 s is raised to 240 s, and the Configure form starts at 240 s. Recommended: 300 s or more. If the form shows old text such as "30-3600", refresh the browser page.
+- Polls `/status` once per heater every **300 s (5 min)** by default: with one heater that is 288 status reads plus about 48 token renewals, roughly **336 requests a day**, which leaves about 64 of the 400 for the app, commands and confirm polls. That is little headroom: if you use the app a lot, raise the interval. Configurable under Configure, **240-3600 s**; a value saved by an older version below 240 s is raised to 240 s, and the Configure form starts at 240 s. Recommended: 300 s or more. If the form shows old text such as "30-3600", refresh the browser page.
 - Recognises quota exhaustion however the API reports it: HTTP 429, or the more common HTTP 200 reply `{"success": false, "error": "Daily request limit exceeded"}`. Any other `success: false` reply counts as a failure too, never as a reading or a successful command.
 - After the daily quota runs out, checks **once an hour** until it resets (the reset time is unknown), logs a warning and shows a notice under **Settings → Repairs**, which clears itself when readings resume. Other errors back off by doubling up to 15 min, honouring `Retry-After`. Polling returns to normal after the next good reading.
 - Doesn't poll right after a command: the cloud still reports the old state for a while, so a poll would show stale values. The change is shown straight away and confirmed by one status read about 20 seconds later (see below).
@@ -119,17 +121,17 @@ Thermowatt's cloud has an undocumented **daily request quota**, shared with the 
 
 ### Request quota steps
 
-The count is every request this integration sent in the last 24 hours (status polls, token renewals, logins, commands). Three limits act on it. All three are set under **Configure** (defaults 370, 390, 400; the warning must be below the soft lock, the soft lock must not be above the hard lock). The three numbers are the same for any number of heaters: they are not multiplied, because it is not known whether the cloud counts per account or per device. Every heater adds its own status polls, so plan the poll interval for them: status polls and token renewals alone should stay below the warning, which means about **600 s or more with two heaters** and **900 s or more with three**. The 24 hour window is rolling (conservative): the cloud may reset its own count at a fixed time instead, so while status polls are paused one status read of one heater still goes out per hour (counted, never a command) and the log notes if the cloud answers it.
+The count is every request this integration sent in the last 24 hours (status polls, token renewals, logins, commands). Three limits act on it. All three are set under **Configure** (defaults 370, 390, 400; the warning must be below the soft lock, the soft lock must not be above the hard lock, and the hard lock must be at least 100). The three numbers are the same for any number of heaters: they are not multiplied, because it is not known whether the cloud counts per account or per device. Every heater adds its own status polls, so plan the poll interval for them: status polls and token renewals alone should stay below the warning, which means about **600 s or more with two heaters** and **900 s or more with three**. The 24 hour window is rolling (conservative): the cloud may reset its own count at a fixed time instead, so while the count is **at the hard limit** (or the cloud itself refuses requests), one status read of one heater still goes out per hour (never a command) and the log notes if the cloud answers it. A probe costs about **2 requests**, because the token has expired during the hour of pause (token renewal plus the status read; 3 if the renewal only follows a rejection). While locked that adds up to about 48 requests a day, and they count like any other. Below the hard limit, in the last request or two of reserve, nothing is probed, so `off` and `auto` can still go out.
 
 | Level | From (default) | What happens |
 |---|---|---|
 | warn | 370 | A notice under **Settings → Repairs** and `quota_level: warn` on the `API requests (24 h)` sensor. Nothing is refused. |
 | soft lock | 390 | Only the commands `auto` and `off` are still sent. Eco, manual, holiday and temperature changes are refused with a clear error. |
-| hard lock | 400 | All commands are refused and status polls pause (the last readings stay visible) until the oldest requests age out of the 24 hour window, then polling resumes by itself. A poll only goes ahead if its status reads (one per heater) plus one possible token renewal still fit under the limit, so the count does not overshoot it. |
+| hard lock | 400 | All commands are refused and status polls pause (the last readings stay visible) until the oldest requests age out of the 24 hour window, then polling resumes by itself. A poll only goes ahead if its status reads (one per heater) plus one possible token renewal still fit under the limit, so the count may overshoot it by 1 to 2 requests, not by a heater's worth. |
 
 The sensor also shows `warn_at`, `soft_lock_at` and `hard_lock_at`. If the defaults don't fit your setup (for example a shorter poll interval), raise them under **Configure**, but keep them below the vendor's limit of roughly 400 to 470 requests a day.
 
-Known gaps: the sign-in requests of the setup dialog (login and heater list, 2 requests) are not counted for a new account, and the app's own requests are not visible. Reconfigure and re-authentication count them when the entry is loaded; an entry that failed to load has no running log to add them to. A redirect, if the cloud ever sent one, would be counted once.
+Known gaps: the sign-in requests of the setup dialog (login and heater list, 2 requests) are not counted for a new account, and the app's own requests are not visible. Reconfigure and re-authentication count them when the entry is loaded; an entry that failed to load has no running log to add them to. The requests of a setup that fails and is retried by Home Assistant are saved to the log, so they count too. A redirect, if the cloud ever sent one, would be counted once.
 
 ### Mode changes are confirmed later
 
