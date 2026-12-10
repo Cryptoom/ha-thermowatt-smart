@@ -109,9 +109,9 @@ def test_quota_level_follows_the_request_count(integration, ha):
 
 
 def test_quota_thresholds_come_from_the_options(integration, ha):
-    options = {"quota_warn": 10, "quota_soft": 20, "quota_hard": 30}
+    options = {"quota_warn": 100, "quota_soft": 200, "quota_hard": 300}
     coordinator, client, session, store = build(integration, ha, options=options)
-    fill(client, 25)
+    fill(client, 250)
     assert coordinator.quota_level() == "soft"
 
 

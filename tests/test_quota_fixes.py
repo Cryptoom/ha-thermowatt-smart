@@ -73,7 +73,7 @@ def test_one_status_probe_per_hour_goes_out_while_hard_locked(integration, ha):
     assert client.request_counts()["command"] == 0
     assert coordinator.data["S1"]["Cmd"] == "65"  # the probed reading is shown
     assert coordinator.data["S2"]["Cmd"] == "17"  # the other keeps its last reading
-    assert coordinator.update_interval.total_seconds() > 60  # still paused, not back to normal
+    assert coordinator.update_interval.total_seconds() >= coordinator._hard_lock_pause()  # still paused, not back to normal
 
     poll(coordinator)  # the next probe is an hour away
     assert session.asked == ["status"]

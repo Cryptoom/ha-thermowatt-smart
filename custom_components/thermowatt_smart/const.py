@@ -46,6 +46,10 @@ CONF_QUOTA_HARD: Final = "quota_hard"
 DEFAULT_QUOTA_WARN: Final = 370
 DEFAULT_QUOTA_SOFT: Final = 390
 DEFAULT_QUOTA_HARD: Final = 400
+# The hard limit can't be set lower than this. The hourly status probe and the
+# reserve for a poll need room under it; with a tiny limit the log would stay
+# above it for good and polling would never resume.
+MIN_QUOTA_HARD: Final = 100
 # The pause at the hard lock is at least this long and at most QUOTA_BACKOFF_INTERVAL;
 # the margin is added so the oldest request really has aged out when polling resumes.
 MIN_QUOTA_PAUSE: Final = 60

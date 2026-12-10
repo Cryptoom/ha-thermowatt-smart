@@ -215,9 +215,18 @@ class ThermowattClient:
         return headers
 
     def _prune_sent(self, now: float) -> None:
-        """Drop entries older than 24 h. Caller holds _sent_lock."""
+        """Drop entries older than 24 h; stamps from the future count as now.
+
+        A clock that ran backwards must not leave entries in the future that
+        never age out. The log is sorted, so only its tail can be affected.
+        Caller holds _sent_lock.
+        """
         while self._sent and self._sent[0][0] <= now - _DAY:
             self._sent.popleft()
+        index = len(self._sent) - 1
+        while index >= 0 and self._sent[index][0] > now:
+            self._sent[index] = (now, self._sent[index][1])
+            index -= 1
 
     def request_counts(self) -> dict[str, int]:
         """Requests attempted in the last 24 h, by kind, plus "total"."""
@@ -289,10 +298,8 @@ class ThermowattClient:
         # a redirect that `requests` follows, the extra hop is not counted.
         now = time.time()
         with self._sent_lock:
+            # Also clamps stamps from the future, so the log stays in time order.
             self._prune_sent(now)
-            if self._sent:
-                # Keep the log in time order even if the clock ran backwards.
-                now = max(now, self._sent[-1][0])
             self._sent.append((now, _request_kind(method, url)))
         if self.on_request is not None:
             try:

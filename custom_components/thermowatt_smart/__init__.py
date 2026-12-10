@@ -305,16 +305,26 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         wait = self.client.seconds_until_below(room) + QUOTA_RESUME_MARGIN
         return min(max(wait, MIN_QUOTA_PAUSE), QUOTA_BACKOFF_INTERVAL)
 
+    def _probe_wanted(self) -> bool:
+        """True where an hourly probe makes sense: at the hard limit itself, or once
+        the cloud has refused requests. In the reserve band below the hard limit
+        nothing is probed, so the last requests stay free for `off` and `auto`."""
+        return self.rate_limited or self.quota_sent() >= self.quota_limits.hard
+
     def _probe_due(self, now: float) -> bool:
         """While locked: True once an hour, to read one heater and see if the cloud still refuses.
 
         The window is rolling and conservative; the cloud may reset its own
-        count at a fixed time instead. One counted status read an hour is the
-        price of noticing that. Never a command.
+        count at a fixed time instead. A probe is a status read of one heater,
+        never a command, and costs about 2 requests: the access token has
+        expired during the hour of pause, so it is renewed first (the 401 path
+        would make it 3). That is up to about 48 requests a day while locked,
+        and they count towards the limit like any other.
         """
         if self._next_probe is None:
             self._next_probe = now + QUOTA_PROBE_INTERVAL
-        if now < self._next_probe:
+        # A poll that fires a few seconds early must not postpone the probe by a whole interval.
+        if now + 5 < self._next_probe:
             return False
         self._next_probe = now + QUOTA_PROBE_INTERVAL
         return True
@@ -418,17 +428,21 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         probe = False
         if pause is None:
             self._next_probe = None
-        elif not self._probe_due(time.time()):
-            # At the hard lock nothing more is sent: wait until the oldest
-            # requests have aged out of the 24 h window, keep what we know.
-            self.update_interval = timedelta(seconds=pause)
-            self.async_update_quota_state()
-            return self.data or {}
         else:
-            probe = True
+            probe_serial = next(iter(self.devices), None)
+            if self._probe_wanted() and probe_serial is not None and self._probe_due(time.time()):
+                probe = True
+            else:
+                if not self._probe_wanted():
+                    self._next_probe = None  # the probe clock starts when the hard limit is reached
+                # Locked: nothing more is sent. Wait until the oldest requests
+                # have aged out of the 24 h window, keep what we know.
+                self.update_interval = timedelta(seconds=pause)
+                self.async_update_quota_state()
+                return self.data or {}
         try:
             data, offline = await self.hass.async_add_executor_job(
-                self._read_every_heater, next(iter(self.devices)) if probe else None
+                self._read_every_heater, probe_serial if probe else None
             )
         except ThermowattAuthError as err:
             # Stops polling and asks the user to re-authenticate. We never
@@ -488,6 +502,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # What was already sent today counts from the first request on.
     store = request_log_store(hass, entry)
     await async_restore_request_log(store, client)
+    try:
+        return await _async_start_entry(hass, entry, client, store)
+    except BaseException:
+        # A setup that fails (cloud 5xx, no heaters yet) is retried by Home
+        # Assistant every ~80 s, each time with a new client. Its requests
+        # were spent all the same and must reach the next attempt's log.
+        try:
+            await store.async_save(client.export_log())
+        except Exception:  # noqa: BLE001 - never hide the real failure
+            _LOGGER.warning("Could not save the Thermowatt request log after a failed setup", exc_info=True)
+        raise
+
+
+async def _async_start_entry(
+    hass: HomeAssistant, entry: ConfigEntry, client: ThermowattClient, store: Store
+) -> bool:
+    data = entry.data
 
     def _connect() -> list[dict]:
         # Reuse the stored session when possible; a restart should not cost a

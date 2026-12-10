@@ -14,6 +14,7 @@ from .const import (
     DEFAULT_QUOTA_HARD,
     DEFAULT_QUOTA_SOFT,
     DEFAULT_QUOTA_WARN,
+    MIN_QUOTA_HARD,
 )
 
 LEVEL_OK = "ok"
@@ -29,11 +30,11 @@ SOFT_LOCK_COMMANDS = frozenset({"auto", "off"})
 
 
 def thresholds_valid(warn: Any, soft: Any, hard: Any) -> bool:
-    """warn < soft <= hard, all whole numbers of at least 1."""
+    """warn < soft <= hard, whole numbers; warn at least 1, hard at least MIN_QUOTA_HARD."""
     numbers = (warn, soft, hard)
     if not all(isinstance(n, int) and not isinstance(n, bool) for n in numbers):
         return False
-    return 1 <= warn < soft <= hard
+    return 1 <= warn < soft <= hard and hard >= MIN_QUOTA_HARD
 
 
 @dataclass(frozen=True)

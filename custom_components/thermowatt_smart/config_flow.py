@@ -34,6 +34,7 @@ from .const import (
     DOMAIN,
     MAX_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
+    MIN_QUOTA_HARD,
     MIN_TEMP,
 )
 from .quota import thresholds_valid
@@ -267,11 +268,15 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
         """One form; saving it reloads the entry through its update listener."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            if thresholds_valid(
+            hard = user_input.get(CONF_QUOTA_HARD)
+            if isinstance(hard, int) and not isinstance(hard, bool) and hard < MIN_QUOTA_HARD:
+                errors["base"] = "quota_hard_too_low"
+            elif thresholds_valid(
                 user_input.get(CONF_QUOTA_WARN), user_input.get(CONF_QUOTA_SOFT), user_input.get(CONF_QUOTA_HARD)
             ):
                 return self.async_create_entry(title="", data=user_input)
-            errors["base"] = "quota_thresholds_order"
+            else:
+                errors["base"] = "quota_thresholds_order"
         # `self.config_entry` only exists on options flows from HA 2024.12;
         # the handler is the entry ID in every supported version.
         entry = self.hass.config_entries.async_get_entry(self.handler)
@@ -285,6 +290,7 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
         cap = current.get(CONF_MAX_SETPOINT)
         shown_cap = None if cap is None else {"suggested_value": cap}
         count = vol.All(vol.Coerce(int), vol.Range(min=1))
+        hard_count = vol.All(vol.Coerce(int), vol.Range(min=MIN_QUOTA_HARD))
         form = vol.Schema({
             vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
             vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
@@ -295,6 +301,6 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
             ),
             vol.Required(CONF_QUOTA_WARN, default=current.get(CONF_QUOTA_WARN, DEFAULT_QUOTA_WARN)): count,
             vol.Required(CONF_QUOTA_SOFT, default=current.get(CONF_QUOTA_SOFT, DEFAULT_QUOTA_SOFT)): count,
-            vol.Required(CONF_QUOTA_HARD, default=current.get(CONF_QUOTA_HARD, DEFAULT_QUOTA_HARD)): count,
+            vol.Required(CONF_QUOTA_HARD, default=current.get(CONF_QUOTA_HARD, DEFAULT_QUOTA_HARD)): hard_count,
         })
         return self.async_show_form(step_id="init", data_schema=form, errors=errors)

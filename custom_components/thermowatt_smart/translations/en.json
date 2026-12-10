@@ -61,12 +61,13 @@
           "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint (but never less than the heater's own minimum). The app and the auto schedule are not limited by it.",
           "quota_warn": "Shows a Repairs notice and sets the API requests sensor's quota_level to warn. Nothing is refused yet. Default 370.",
           "quota_soft": "From here only the commands auto and off are still sent; eco, manual, holiday and temperature changes are refused. Default 390.",
-          "quota_hard": "From here no command is sent, and status polls pause as soon as one more poll could pass this number (once a rolling hour, one status read still goes out), until the count has dropped again. Must be at least the soft lock; the warning must be below the soft lock. Default 400. The numbers are the same for any number of heaters."
+          "quota_hard": "From here no command is sent, and status polls pause as soon as one more poll could pass this number, until the count has dropped again. Once the count is at this number (or the cloud itself refuses requests), one status read an hour still goes out to notice a reset on the cloud's side; it costs about 2 requests (token renewal and status). At least 100 and at least the soft lock; the warning must be below the soft lock. Default 400. The numbers are the same for any number of heaters."
         }
       }
     },
     "error": {
-      "quota_thresholds_order": "The warning must be below the soft lock, and the soft lock must not be above the hard lock."
+      "quota_thresholds_order": "The warning must be below the soft lock, and the soft lock must not be above the hard lock.",
+      "quota_hard_too_low": "The hard lock must be at least 100. With a lower number the request count would stay above it and polling would never resume."
     }
   },
   "entity": {

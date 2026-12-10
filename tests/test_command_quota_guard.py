@@ -107,12 +107,12 @@ def test_a_rate_limited_account_refuses_without_counting(integration):
 
 
 def test_the_locks_follow_the_configured_thresholds(integration):
-    options = {"quota_warn": 10, "quota_soft": 20, "quota_hard": 30}
-    entity, client = heater(integration, total=20, options=options)
+    options = {"quota_warn": 100, "quota_soft": 200, "quota_hard": 300}
+    entity, client = heater(integration, total=200, options=options)
 
     refused(entity.async_set_operation_mode("eco"))
     asyncio.run(entity.async_set_operation_mode("auto"))
-    client.total = 30
+    client.total = 300
     refused(entity.async_set_operation_mode("auto"))
 
 
