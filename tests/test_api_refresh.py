@@ -178,3 +178,30 @@ def test_refresh_refused_in_a_200_body_asks_for_sign_in(api):
 
     with pytest.raises(api.ThermowattAuthError):
         client.get_status("serial")
+
+
+def test_reading_the_heater_list_does_not_earn_patience(api):
+    # Setup reads the heater list first. If that works but the first status
+    # poll meets a 401 and a failing refresh, setup must still end in a
+    # sign-in request rather than being retried.
+    session = Session(status=[Reply(401)], refresh=[Reply(503)])
+    session.replies["user-info"] = [Reply(200, {"result": {"termostati": []}})]
+    client = client_with(api, session)
+    client.list_devices()
+
+    with pytest.raises(api.ThermowattAuthError):
+        client.get_status("serial")
+
+
+def test_a_failed_status_request_does_not_refill_the_budget(api):
+    budget = api._REFRESH_SERVER_ERROR_BUDGET
+    session = Session(status=[Reply(401)] * budget + [Reply(500), Reply(401)], refresh=[Reply(503)] * (budget + 1))
+    client = proven(api, session)
+
+    for _ in range(budget):
+        with pytest.raises(api.ThermowattApiError):
+            client.get_status("serial")
+    with pytest.raises(api.ThermowattApiError):
+        client.get_status("serial")  # HTTP 500 on /status itself
+    with pytest.raises(api.ThermowattAuthError):
+        client.get_status("serial")

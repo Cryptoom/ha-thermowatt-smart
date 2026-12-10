@@ -66,10 +66,12 @@ def _request_kind(method: str, url: str) -> str:
 _MIN_EARLY_REFRESH_SPACING = 600
 
 # How many HTTP 5xx replies to /refresh in a row count as a passing cloud
-# fault before the session counts as lost. Every good request refills it, so
-# it is zero until this client has seen the session work: after a restart
-# with a dead session Home Assistant asks for sign-in at once instead of
-# retrying setup (and spending requests) for as long as the fault lasts.
+# fault before the session counts as lost. Only a good status reading refills
+# it (the heater list read at setup does not), so it is zero until this
+# client has polled successfully: after a restart with a dead session Home
+# Assistant asks for sign-in at once instead of retrying setup (and spending
+# requests) for as long as the fault lasts. An early refresh and the refresh
+# after a 401 both count, so a dead session is given up after about 4 polls.
 _REFRESH_SERVER_ERROR_BUDGET = 8
 
 
@@ -346,7 +348,6 @@ class ThermowattClient:
             if _is_quota_error(error):
                 raise ThermowattRateLimitError(f"{method} {endpoint} refused: {error}", daily=True)
             raise ThermowattApiError(f"{method} {endpoint} refused: {error}")
-        self._refresh_fault_budget = _REFRESH_SERVER_ERROR_BUDGET
         return resp
 
     @staticmethod
@@ -367,6 +368,8 @@ class ThermowattClient:
         # An empty or partial result is not a reading; never show it as one.
         if not isinstance(result, dict) or "T_Avg" not in result:
             raise ThermowattApiError(f"/status for {serial} returned no readings")
+        with self._lock:
+            self._refresh_fault_budget = _REFRESH_SERVER_ERROR_BUDGET
         return result
 
     def set_temperature(self, serial: str, temp_c: int) -> None:
