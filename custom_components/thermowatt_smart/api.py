@@ -13,6 +13,12 @@ Rate-limit safety rules this client follows:
   off. The API reports it either as HTTP 429 or, more often, as HTTP 200 with
   {"success": false, "error": "Daily request limit exceeded"}, so every 200
   body is checked too. Any other `success: false` body is a failure.
+- A heater that dropped off Wi-Fi makes /status answer 200 with {"success":
+  false, "error": "Water heater not found, check the Wi-Fi connection"}. That
+  is not a cloud fault: it raises ThermowattDeviceOfflineError so the caller
+  can show the heater as offline and keep its normal polling rhythm.
+- The request log (what the 24 h counter and the quota guard read) can be
+  exported and loaded again, so it survives a Home Assistant restart.
 - The access token lasts about 30 minutes. When it is a JWT with an `exp`
   claim, it is refreshed shortly before it expires instead of after a 401:
   two requests (refresh + poll) instead of three (failed poll + refresh +
@@ -28,7 +34,7 @@ import logging
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -98,6 +104,10 @@ class ThermowattAuthError(ThermowattApiError):
     """Credentials/tokens rejected. Polling must stop until the user re-authenticates."""
 
 
+class ThermowattDeviceOfflineError(ThermowattApiError):
+    """The cloud answered, but this heater is not connected to it (Wi-Fi down)."""
+
+
 class ThermowattRateLimitError(ThermowattApiError):
     """HTTP 429, or a 200 body saying the daily request limit is exceeded."""
 
@@ -126,6 +136,10 @@ def _body_error(resp: requests.Response) -> str | None:
 
 def _is_quota_error(error: str) -> bool:
     return "limit exceeded" in error.lower()
+
+
+def _is_offline_error(error: str) -> bool:
+    return "water heater not found" in error.lower()
 
 
 def _retry_after(resp: requests.Response) -> float | None:
@@ -175,6 +189,10 @@ class ThermowattClient:
         self._sent: deque[tuple[float, str]] = deque()
         self._sent_lock = threading.Lock()  # read from the event loop, written from workers
         self.counting_since: float = time.time()
+        # Called (from the worker thread) after every counted request, so the
+        # owner can save the log. Must not raise into the request; if it does
+        # the error is only logged.
+        self.on_request: Callable[[], None] | None = None
 
     # ------------------------------------------------------------------ tokens
 
@@ -212,11 +230,68 @@ class ThermowattClient:
         counts["total"] = sum(counts.values())
         return counts
 
+    def export_log(self) -> dict[str, Any]:
+        """The request log as plain JSON data, for storage."""
+        with self._sent_lock:
+            self._prune_sent(time.time())
+            return {
+                "counting_since": self.counting_since,
+                "sent": [[stamp, kind] for stamp, kind in self._sent],
+            }
+
+    def load_log(self, saved: Any, now: float | None = None) -> None:
+        """Merge a log from `export_log` into this one. Damaged data is ignored.
+
+        Entries older than 24 h, or from the future, are dropped.
+        """
+        if not isinstance(saved, dict):
+            return
+        now = time.time() if now is None else now
+        loaded: list[tuple[float, str]] = []
+        entries = saved.get("sent")
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            stamp, kind = entry
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+                continue
+            if not isinstance(kind, str) or not now - _DAY < stamp <= now + 60:
+                continue
+            loaded.append((float(stamp), kind))
+        since = saved.get("counting_since")
+        with self._sent_lock:
+            self._sent = deque(sorted([*self._sent, *loaded], key=lambda item: item[0]))
+            self._prune_sent(now)
+            if (
+                isinstance(since, (int, float)) and not isinstance(since, bool)
+                and math.isfinite(since) and since <= now
+            ):
+                self.counting_since = min(self.counting_since, float(since))
+
+    def seconds_until_below(self, limit: int, now: float | None = None) -> float:
+        """How long until fewer than `limit` requests are inside the 24 h window.
+
+        0 if that is already so. Used to pause polling at the hard lock.
+        """
+        now = time.time() if now is None else now
+        with self._sent_lock:
+            self._prune_sent(now)
+            excess = len(self._sent) - limit
+            if excess < 0:
+                return 0.0
+            # The (excess + 1) oldest entries must age out; the newest of them decides.
+            return max(0.0, self._sent[excess][0] + _DAY - now)
+
     def _send(self, method: str, url: str, headers: dict[str, str], **kwargs) -> requests.Response:
         now = time.time()
         with self._sent_lock:
             self._prune_sent(now)
             self._sent.append((now, _request_kind(method, url)))
+        if self.on_request is not None:
+            try:
+                self.on_request()
+            except Exception:  # noqa: BLE001 - saving the log must never fail a request
+                _LOGGER.debug("Request log save hook failed", exc_info=True)
         try:
             return self.session.request(method, url, headers=headers, verify=True, timeout=_TIMEOUT, **kwargs)
         except requests.RequestException as err:
@@ -347,6 +422,8 @@ class ThermowattClient:
         if error := _body_error(resp):
             if _is_quota_error(error):
                 raise ThermowattRateLimitError(f"{method} {endpoint} refused: {error}", daily=True)
+            if _is_offline_error(error):
+                raise ThermowattDeviceOfflineError(f"{method} {endpoint}: {error}")
             raise ThermowattApiError(f"{method} {endpoint} refused: {error}")
         return resp
 
