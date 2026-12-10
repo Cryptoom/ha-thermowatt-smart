@@ -47,6 +47,18 @@ def test_the_probe_clock_only_starts_at_the_hard_limit(integration, ha):
     assert coordinator._next_probe is not None
 
 
+def test_the_probe_clock_is_dropped_when_the_count_leaves_the_hard_limit(integration, ha):
+    coordinator, client, session, store = build(integration, ha, status=[reading()])
+    fill(client, 400)
+    poll(coordinator)
+    assert coordinator._next_probe is not None
+
+    fill(client, 399)  # aged below the hard limit, still in the reserve band
+    poll(coordinator)
+
+    assert coordinator._next_probe is None  # no stale clock that probes the moment 400 is reached again
+
+
 def test_a_cloud_refusal_allows_the_probe_below_the_hard_limit(integration, ha):
     coordinator, client, session, store = build(integration, ha, status=[reading()])
     fill(client, 399)
@@ -390,9 +402,9 @@ def test_a_second_command_waits_for_the_first_and_is_then_refused(integration, h
     results: dict[str, str | None] = {}
 
     def slow_first() -> None:
+        time.sleep(0.4)  # the request is only counted when it goes out, at the end
         client._sent.append((time.time(), "command"))  # takes the last free request
         sent.append("first")
-        time.sleep(0.4)
 
     def second() -> None:
         sent.append("second")
