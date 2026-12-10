@@ -15,7 +15,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThermowattCoordinator
 from .api import ThermowattApiError
-from .const import CMD_FAMILIES, CMD_ON_BIT, DOMAIN, MAX_TEMP, MIN_TEMP, OPERATION_MODES
+from .const import (
+    CMD_FAMILIES,
+    CMD_ON_BIT,
+    CONF_MAX_SETPOINT,
+    DOMAIN,
+    MAX_TEMP,
+    MIN_TEMP,
+    OPERATION_MODES,
+)
 from .entity import ThermowattEntity, as_float, as_int, decode_mode
 
 # Mode -> Cmd value with the on bit set (the inverse of decode_mode).
@@ -102,8 +110,18 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         return as_int(self.status.get("T_set_min")) or MIN_TEMP
 
     @property
+    def _setpoint_cap(self) -> int | None:
+        """The user's own limit for manual setpoints sent from here, if set."""
+        return as_int(self.coordinator.config_entry.options.get(CONF_MAX_SETPOINT))
+
+    @property
     def max_temp(self) -> float:
-        return as_int(self.status.get("T_set_max")) or MAX_TEMP
+        heater_max = as_int(self.status.get("T_set_max")) or MAX_TEMP
+        cap = self._setpoint_cap
+        if cap is None:
+            return heater_max
+        # Never below the minimum, or the temperature control has no range.
+        return max(self.min_temp, min(heater_max, cap))
 
     @property
     def native_current_temperature(self) -> float | None:
@@ -209,6 +227,10 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
                 "mode can't be chosen here. Wait for the next status update or "
                 "switch to manual in the app."
             )
+        if operation_mode == "manual" and self._setpoint_cap is not None:
+            # The heater's last manual setpoint may have been set higher in
+            # the app; the cap applies to whatever is sent from here.
+            setpoint = min(setpoint, int(self.max_temp))
         await self._async_send(
             self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
         )

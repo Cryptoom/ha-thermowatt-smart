@@ -63,6 +63,29 @@ class _Celsius:
     CELSIUS = "°C"
 
 
+class _ConfigFlow:
+    def __init_subclass__(cls, domain: str | None = None, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+
+
+class _OptionsFlow:
+    hass = None
+    handler = None
+
+    def async_show_form(self, **kwargs):
+        return {"type": "form", **kwargs}
+
+    def async_create_entry(self, **kwargs):
+        return {"type": "create_entry", **kwargs}
+
+
+class _Selector:
+    PASSWORD = "password"
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+
 def _install_stand_ins() -> None:
     if PKG in sys.modules:
         return
@@ -76,8 +99,25 @@ def _install_stand_ins() -> None:
         WaterHeaterEntity=_WaterHeaterEntity,
         WaterHeaterEntityFeature=_Feature,
     )
-    _module("homeassistant.config_entries", ConfigEntry=object)
-    _module("homeassistant.const", ATTR_TEMPERATURE="temperature", UnitOfTemperature=_Celsius)
+    _module(
+        "homeassistant.config_entries",
+        ConfigEntry=object,
+        ConfigFlow=_ConfigFlow,
+        OptionsFlow=_OptionsFlow,
+    )
+    _module(
+        "homeassistant.const",
+        ATTR_TEMPERATURE="temperature",
+        CONF_EMAIL="email",
+        CONF_PASSWORD="password",
+        UnitOfTemperature=_Celsius,
+    )
+    _module(
+        "homeassistant.helpers.selector",
+        TextSelector=_Selector,
+        TextSelectorConfig=_Selector,
+        TextSelectorType=_Selector,
+    )
     _module("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
     _module(
         "homeassistant.exceptions",
@@ -108,3 +148,8 @@ def const():
 @pytest.fixture(scope="session")
 def water_heater():
     return load("water_heater")
+
+
+@pytest.fixture(scope="session")
+def config_flow():
+    return load("config_flow")

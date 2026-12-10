@@ -49,11 +49,13 @@
         "title": "Thermowatt Smart options",
         "data": {
           "element_kw": "Heating element power (kW)",
-          "poll_interval": "Poll interval (seconds)"
+          "poll_interval": "Poll interval (seconds)",
+          "max_setpoint": "Highest manual temperature (°C, optional)"
         },
         "data_description": {
           "element_kw": "Used only to estimate energy use from heating time.",
-          "poll_interval": "240-3600. The account's daily request quota is about 500 and is shared with the app, so don't go lower. 300 or more is recommended."
+          "poll_interval": "240-3600. The account's daily request quota is about 500 and is shared with the app, so don't go lower. 300 or more is recommended.",
+          "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint. The app and the auto schedule are not limited by it."
         }
       }
     }

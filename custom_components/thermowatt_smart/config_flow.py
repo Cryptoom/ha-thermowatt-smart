@@ -19,6 +19,7 @@ from .const import (
     CONF_DEVICE_UUID,
     CONF_DEVICES,
     CONF_ELEMENT_KW,
+    CONF_MAX_SETPOINT,
     CONF_POLL_INTERVAL,
     CONF_REFRESH_TOKEN,
     DEFAULT_APP_VERSION,
@@ -27,6 +28,7 @@ from .const import (
     DOMAIN,
     MAX_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
+    MIN_TEMP,
 )
 
 # Masked input, so the password isn't shown while it is typed.
@@ -237,7 +239,7 @@ class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class ThermowattOptionsFlow(config_entries.OptionsFlow):
-    """Element power rating (energy estimate) and poll interval."""
+    """Element power rating (energy estimate), poll interval, manual setpoint cap."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         """One form; saving it reloads the entry through its update listener."""
@@ -254,6 +256,11 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
             form = vol.Schema({
                 vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
                 vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
+                # Optional and without a default: an emptied field is left out
+                # of the saved options, which removes the cap again.
+                vol.Optional(
+                    CONF_MAX_SETPOINT, description={"suggested_value": current.get(CONF_MAX_SETPOINT)}
+                ): vol.All(vol.Coerce(int), vol.Range(min=MIN_TEMP)),
             })
             return self.async_show_form(step_id="init", data_schema=form)
         return self.async_create_entry(title="", data=user_input)

@@ -55,6 +55,11 @@ OPERATION_MODES = ["off", *CMD_FAMILIES.values()]
 # "manual" uses before any setpoint has been seen.
 MIN_TEMP, MAX_TEMP = 20, 70
 
+# Optional cap on the manual setpoint Home Assistant sends (options flow).
+# Unset = the heater's own limit. It only limits commands from Home
+# Assistant: the app and the heater's auto schedule are not affected.
+CONF_MAX_SETPOINT: Final = "max_setpoint"
+
 # Heating element power for the estimated energy sensor (options flow).
 # Thermann's electric models commonly use a 3.6 kW element.
 CONF_ELEMENT_KW: Final = "element_kw"
