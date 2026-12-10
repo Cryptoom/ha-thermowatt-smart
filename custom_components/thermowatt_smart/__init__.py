@@ -1,6 +1,7 @@
 """The Thermowatt Smart integration (Thermowatt-based smart electric water heaters)."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from collections.abc import Callable
 import datetime
@@ -58,6 +59,7 @@ from .const import (
     QUOTA_PROBE_INTERVAL,
     QUOTA_RESUME_MARGIN,
     REQUEST_LOG_SAVE_DELAY,
+    SCHEDULE_PARTIAL_RECHECK_DELAY,
     SCHEDULE_REFRESH_INTERVAL,
     SCHEDULE_RETRY_INTERVAL,
 )
@@ -69,7 +71,9 @@ from .schedule import (
     adaptive_seconds,
     limits_from_status,
     parse_plan,
+    retry_delay,
     time_prg_for,
+    validate_payload,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -210,6 +214,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         # The weekly plan of each heater, and the timer of its pending confirm read.
         self.schedules: dict[str, ScheduleState] = {serial: ScheduleState() for serial in self.devices}
         self._schedule_confirms: dict[str, object] = {}
+        # One plan change or read at a time per heater: a change reads the plan,
+        # edits it and writes it back, and two of them interleaving would drop one edit.
+        self._schedule_locks: dict[str, asyncio.Lock] = {}
         self._schedule_timer: object = None  # the next automatic read
         # Save the request log (debounced) after every request, so a restart
         # doesn't forget what was already spent today.
@@ -454,16 +461,28 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             "Try later or use the app."
         )
 
-    def _schedule_failed(self, state: ScheduleState, message: str, now: float) -> ScheduleState:
+    def _schedule_lock(self, serial: str) -> asyncio.Lock:
+        return self._schedule_locks.setdefault(serial, asyncio.Lock())
+
+    def _schedule_failed(
+        self, state: ScheduleState, message: str, now: float, *, invalid: bool = False
+    ) -> ScheduleState:
+        """Keep the old plan, flag it stale. `invalid`: the heater answered with a plan we refuse."""
         if not state.stale:
             _LOGGER.warning("Could not read the Thermowatt schedule: %s", message)
         state.stale = True
         state.error = message
-        state.next_try = now + SCHEDULE_RETRY_INTERVAL
+        if invalid:
+            state.parse_failures += 1
+        state.next_try = now + retry_delay(state.parse_failures, SCHEDULE_RETRY_INTERVAL, SCHEDULE_REFRESH_INTERVAL)
         self.async_update_listeners()
         return state
 
     async def async_read_schedule(self, serial: str, *, expected: Plan | None = None) -> ScheduleState:
+        async with self._schedule_lock(serial):
+            return await self._read_schedule_locked(serial, expected)
+
+    async def _read_schedule_locked(self, serial: str, expected: Plan | None) -> ScheduleState:
         """Read one heater's plan (one request) and remember it if it is valid.
 
         An empty or invalid reply never replaces the remembered plan: it is
@@ -489,8 +508,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         try:
             plan = parse_plan(raw, low, high)
         except SchedulePlanError as err:
-            return self._schedule_failed(state, str(err), now)
+            return self._schedule_failed(state, str(err), now, invalid=True)
         state.plan, state.read_at, state.stale, state.error = plan, now, False, None
+        state.parse_failures = 0
         state.next_try = now + SCHEDULE_REFRESH_INTERVAL
         if expected is not None:
             state.mismatch = plan.days != expected.days
@@ -531,6 +551,17 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 "Thermowatt is rate limiting this account; the schedule can't be changed "
                 "until a status poll succeeds again. Try later or use the app."
             )
+        async with self._schedule_lock(serial):
+            return await self._write_plan_locked(serial, change, tcomfort, time_prg)
+
+    async def _write_plan_locked(
+        self,
+        serial: str,
+        change: Callable[[Plan], Plan],
+        tcomfort: int | None,
+        time_prg: str | None,
+    ) -> bool:
+        state = self.schedules[serial]
         needed = 3 if tcomfort is not None else 2
         if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
             raise HomeAssistantError(refusal)
@@ -544,9 +575,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             try:
                 fresh = parse_plan(raw, low, high)
             except SchedulePlanError as err:
-                self._schedule_failed(state, str(err), time.time())
+                self._schedule_failed(state, str(err), time.time(), invalid=True)
                 raise HomeAssistantError(f"{err}. Nothing was written.") from err
             state.plan, state.read_at, state.stale, state.error = fresh, time.time(), False, None
+            state.parse_failures = 0
             try:
                 new_plan = change(fresh)
             except SchedulePlanError as err:
@@ -554,15 +586,21 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             hold_changes = tcomfort is not None and tcomfort != fresh.base_temperature
             if new_plan.days == fresh.days and not hold_changes:
                 return False
+            if time_prg is None:
+                time_prg = time_prg_for(self._local_now())
+            # The plan is built and checked before anything is sent: an invalid
+            # plan must not leave a changed Tcomfort behind.
+            payload = new_plan.payload(time_prg)
+            try:
+                validate_payload(payload)
+            except SchedulePlanError as err:
+                raise HomeAssistantError(f"{err}. Nothing was written.") from err
             if hold_changes:
                 refusal, _ = await self.hass.async_add_executor_job(
                     self._guarded, "tcomfort", self.client.set_tcomfort, serial, tcomfort
                 )
                 if refusal is not None:
                     raise HomeAssistantError(refusal)
-            if time_prg is None:
-                time_prg = time_prg_for(self._local_now())
-            payload = new_plan.payload(time_prg)
             try:
                 refusal, _ = await self.hass.async_add_executor_job(
                     self._guarded, "schedule", self.client.set_schedule, serial, payload
@@ -571,10 +609,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                     raise HomeAssistantError(refusal)
             except (SchedulePlanError, ThermowattApiError, HomeAssistantError) as err:
                 if hold_changes:
-                    raise HomeAssistantError(
+                    message = (
                         f"The hold temperature was changed to {tcomfort} °C but writing the plan "
                         f"failed ({err}). Run the change again."
-                    ) from err
+                    )
+                    self._schedule_half_written(serial, state, message)
+                    raise HomeAssistantError(message) from err
                 if isinstance(err, SchedulePlanError):
                     raise HomeAssistantError(f"{err}. Nothing was written.") from err
                 raise
@@ -594,6 +634,22 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         )
         return True
 
+    def _schedule_half_written(self, serial: str, state: ScheduleState, message: str) -> None:
+        """Tcomfort went out but the plan did not: the plan shown is no longer what the heater has.
+
+        The old plan stays visible but flagged stale, and the plan is read again
+        in a few minutes instead of at the next regular read.
+        """
+        state.stale, state.error = True, message
+        state.next_try = time.time() + SCHEDULE_PARTIAL_RECHECK_DELAY
+        previous = self._schedule_confirms.pop(serial, None)
+        if callable(previous):
+            previous()
+        self._schedule_confirms[serial] = async_call_later(
+            self.hass, SCHEDULE_PARTIAL_RECHECK_DELAY, functools.partial(self._async_confirm_schedule, serial, None)
+        )
+        self.async_update_listeners()
+
     async def async_start_schedule_reads(self) -> None:
         """Read every heater's plan now, then again every SCHEDULE_REFRESH_INTERVAL.
 
@@ -610,13 +666,17 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             if serial not in self.offline:
                 await self.async_read_schedule(serial)
         retry = any(state.plan is None or state.stale for state in self.schedules.values())
-        self._schedule_timer = async_call_later(
-            self.hass,
-            SCHEDULE_RETRY_INTERVAL if retry else SCHEDULE_REFRESH_INTERVAL,
-            self._async_schedule_tick,
+        # A plan the heater keeps returning in an invalid form is asked for less
+        # and less often (30 min, 1 h, 2 h ... up to the normal 6 h), not every 30 minutes forever.
+        failures = max((state.parse_failures for state in self.schedules.values()), default=0)
+        delay = (
+            retry_delay(failures, SCHEDULE_RETRY_INTERVAL, SCHEDULE_REFRESH_INTERVAL)
+            if retry
+            else SCHEDULE_REFRESH_INTERVAL
         )
+        self._schedule_timer = async_call_later(self.hass, delay, self._async_schedule_tick)
 
-    async def _async_confirm_schedule(self, serial: str, expected: Plan, _now: object = None) -> None:
+    async def _async_confirm_schedule(self, serial: str, expected: Plan | None, _now: object = None) -> None:
         self._schedule_confirms.pop(serial, None)
         await self.async_read_schedule(serial, expected=expected)
 
@@ -881,16 +941,16 @@ async def _async_start_entry(
         await coordinator.async_config_entry_first_refresh()
     else:
         coordinator.async_start_rate_limited(rate_limited)
-    # The weekly plan: read once now (the sensor shows it from the start) and
-    # again every few hours. A failure here is kept in the plan's state, not raised.
-    await coordinator.async_start_schedule_reads()
-
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
     remove_listener = entry.add_update_listener(_async_update_listener)
     entry.async_on_unload(remove_listener)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # The weekly plan: read once now and again every few hours, started only
+    # now that setup has succeeded, so a failed setup leaves no timer behind.
+    # A failure here is kept in the plan's state, not raised.
+    await coordinator.async_start_schedule_reads()
     return True
 
 

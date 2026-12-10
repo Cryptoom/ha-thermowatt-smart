@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import ThermowattCoordinator
 from .api import ThermowattApiError
@@ -65,10 +66,28 @@ EXTRA_ATTRIBUTES = {
 SERVICE_SET_SCHEDULE = "set_schedule"
 # Per weekday: windows like "06:00-10:00, 18:00-24:00" as one string or a list, or "none".
 _WINDOWS = vol.Any(str, [str])
+
+
+def _whole_degrees(value: Any) -> int:
+    """A whole number of degrees; 55.5 or "55.5" is refused, not cut down to 55."""
+    if isinstance(value, bool):
+        raise vol.Invalid("must be a whole number of degrees")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as err:
+        raise vol.Invalid("must be a whole number of degrees") from err
+    if not number.is_integer():
+        raise vol.Invalid("must be a whole number of degrees")
+    return int(number)
+
+
+# The same range the service's selector in services.yaml offers (20 to 70);
+# the heater's own limits from /status are checked on top of it.
+_WHOLE_DEGREES = vol.All(_whole_degrees, vol.Range(min=MIN_TEMP, max=MAX_TEMP))
 SET_SCHEDULE_SCHEMA = {
     **{vol.Optional(name): _WINDOWS for name in DAY_NAMES},
-    vol.Optional("window_temperature"): vol.All(vol.Coerce(int), vol.Range(min=0, max=99)),
-    vol.Optional("tcomfort"): vol.All(vol.Coerce(int), vol.Range(min=0, max=99)),
+    vol.Optional("window_temperature"): _WHOLE_DEGREES,
+    vol.Optional("tcomfort"): _WHOLE_DEGREES,
 }
 SERVICE_SET_HOLIDAY = "set_holiday"
 # A date, a datetime or an ISO string: what the date and datetime selectors and
@@ -314,7 +333,9 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         after the end date; "auto" ends it early.
         """
         try:
-            end_date = resolve_holiday_end(end, self.coordinator.client.today())
+            end_date = resolve_holiday_end(
+                end, self.coordinator.client.today(), to_local=dt_util.as_local
+            )
         except HolidayError as err:
             raise ServiceValidationError(str(err)) from err
         await self._async_send("holiday", self.coordinator.client.set_holiday, self._serial, end_date)

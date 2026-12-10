@@ -9,6 +9,7 @@ temperature in degrees Celsius ("30" or "60"). The resolution is one hour.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import datetime as dt
 import re
@@ -19,6 +20,11 @@ from .const import MAX_HOLIDAY_DAYS, MAX_TEMP, MIN_TEMP
 DAY_KEYS = tuple(f"DayPrg_{index}" for index in range(7))
 DAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 HOURS = 24
+# The lowest value a plan hour may hold: the heater's frost protection level.
+# A plan read from the heater is accepted down to here even if /status gives a
+# higher T_set_min, so a plan with frost hours is not rejected forever.
+PLAN_MIN = 16
+PLAN_MAX = 99  # two digits
 _DAY_PATTERN = re.compile(r"[0-9]{48}")
 _TIME_PRG_PATTERN = re.compile(r"[0-9]{1,5}")
 
@@ -60,6 +66,8 @@ def validate_payload(payload: Any) -> None:
         day = payload[key]
         if not isinstance(day, str) or not _DAY_PATTERN.fullmatch(day):
             raise SchedulePlanError(f"{key} is not exactly 48 digits (24 hours of two digits)")
+        if any(not PLAN_MIN <= int(day[index : index + 2]) <= PLAN_MAX for index in range(0, 48, 2)):
+            raise SchedulePlanError(f"{key} holds an hour outside {PLAN_MIN}-{PLAN_MAX} °C (an empty or zeroed plan?)")
 
 
 @dataclass(frozen=True)
@@ -98,6 +106,7 @@ def parse_plan(raw: Any, t_min: int = MIN_TEMP, t_max: int = MAX_TEMP) -> Plan:
     """
     if not isinstance(raw, dict) or not raw:
         raise SchedulePlanError("The heater returned no schedule")
+    t_min = min(t_min, PLAN_MIN)
     days: list[tuple[int, ...]] = []
     for key in DAY_KEYS:
         text = raw.get(key)
@@ -136,27 +145,47 @@ class ScheduleState:
     error: str | None = None
     next_try: float = 0.0  # earliest epoch time of the next automatic read
     mismatch: bool = False  # the confirm read after a write did not show what was written
+    parse_failures: int = 0  # reads in a row that returned a plan that is not valid (reset by a good one)
+
+
+def retry_delay(failures: int, base: int, cap: int) -> int:
+    """Seconds until the next read after `failures` invalid plans in a row: base, then doubling up to cap."""
+    return min(base * 2 ** min(max(failures - 1, 0), 16), cap)
 
 
 class HolidayError(ValueError):
     """The holiday end date is not usable."""
 
 
-def resolve_holiday_end(value: Any, today: dt.date, max_days: int = MAX_HOLIDAY_DAYS) -> dt.date:
+def resolve_holiday_end(
+    value: Any,
+    today: dt.date,
+    max_days: int = MAX_HOLIDAY_DAYS,
+    to_local: Callable[[dt.datetime], dt.datetime] | None = None,
+) -> dt.date:
     """The date a holiday ends, from a date, a datetime or an ISO string; HolidayError otherwise.
 
     The cloud takes whole days, so a time of day is dropped. The end must be
     after `today` (a holiday that ends today is no holiday) and at most
     `max_days` ahead, so a typo like the wrong year cannot park the heater.
+    A datetime with a time zone is first converted with `to_local` (Home
+    Assistant's zone), so 23:00 UTC is the next day for a user in Cyprus.
     """
+    if isinstance(value, str) and len(value.strip()) != 10:
+        try:
+            value = dt.datetime.fromisoformat(value.strip())
+        except ValueError as err:
+            raise HolidayError(f"{value!r} is not a date (use YYYY-MM-DD)") from err
     if isinstance(value, dt.datetime):
+        if value.tzinfo is not None and to_local is not None:
+            value = to_local(value)
         end = value.date()
     elif isinstance(value, dt.date):
         end = value
     elif isinstance(value, str):
         text = value.strip()
         try:
-            end = dt.date.fromisoformat(text) if len(text) == 10 else dt.datetime.fromisoformat(text).date()
+            end = dt.date.fromisoformat(text)
         except ValueError as err:
             raise HolidayError(f"{value!r} is not a date (use YYYY-MM-DD)") from err
     else:
@@ -277,6 +306,43 @@ def check_temperature(value: int, name: str, t_min: int, t_max: int) -> int:
     return value
 
 
+def _lift_levels_under_the_hold(
+    rows: list[list[int]],
+    days: dict[int, list[tuple[int, int]]],
+    old_base: int,
+    new_base: int,
+    window_temperature: int | None,
+    t_min: int,
+    t_max: int,
+) -> None:
+    """Keep the heating windows above a raised hold temperature, or refuse.
+
+    A new hold at or above a level that windows on the days left as they are
+    still use would turn the plan upside down (the "hold" would be the hottest
+    value, and the windows colder than the rest). That is refused unless the
+    same call gives a `window_temperature` above the new hold: those hours are
+    then moved up to it.
+    """
+    low_levels = {
+        value
+        for index, row in enumerate(rows)
+        if index not in days
+        for value in row
+        if old_base < value <= new_base
+    }
+    if not low_levels:
+        return
+    if window_temperature is None or window_temperature <= new_base:
+        raise SchedulePlanError(
+            f"tcomfort ({new_base} °C) must stay below the plan's heating level "
+            f"({max(low_levels)} °C): lower it, or give a window_temperature above it"
+        )
+    check_temperature(window_temperature, "window_temperature", t_min, t_max)
+    for index, row in enumerate(rows):
+        if index not in days:
+            row[:] = [window_temperature if value in low_levels else value for value in row]
+
+
 def apply_changes(
     plan: Plan,
     days: dict[int, list[tuple[int, int]]],
@@ -297,6 +363,8 @@ def apply_changes(
     new_base = old_base if tcomfort is None else check_temperature(tcomfort, "tcomfort", t_min, t_max)
     rows = [list(day) for day in plan.days]
     if new_base != old_base:
+        # Before the hold hours move, so the levels compared are the plan's own.
+        _lift_levels_under_the_hold(rows, days, old_base, new_base, window_temperature, t_min, t_max)
         rows = [[new_base if value == old_base else value for value in row] for row in rows]
     if days:
         temperature = window_temperature if window_temperature is not None else plan.comfort_temperature

@@ -80,10 +80,10 @@ def test_the_plan_after_an_offline_phase_is_refused(schedule):
 
 
 def test_temperatures_outside_the_heaters_range_are_refused(schedule):
-    with pytest.raises(schedule.SchedulePlanError, match="outside 20-70"):
+    with pytest.raises(schedule.SchedulePlanError, match="outside 16-70"):
         schedule.parse_plan(plan_with(DayPrg_2=day({5: 99})))
-    with pytest.raises(schedule.SchedulePlanError, match="outside 20-70"):
-        schedule.parse_plan(plan_with(DayPrg_2=day({5: 10})))
+    with pytest.raises(schedule.SchedulePlanError, match="outside 16-70"):
+        schedule.parse_plan(plan_with(DayPrg_2=day({5: 15})))
     assert schedule.parse_plan(plan_with(DayPrg_2=day({5: 75})), 20, 80).days[2][5] == 75
 
 

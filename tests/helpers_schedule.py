@@ -13,9 +13,19 @@ SERIAL = "S1"
 DEVICES = [{"seriale": SERIAL, "nome": "Heater", "type": "TMEC"}]
 NICOSIA = ZoneInfo("Europe/Nicosia")
 
-# A real plan (measured 10.12.2026): every day 06-10 and 18-24 at 60 C, base 30 C.
-DAY = "30" * 6 + "60" * 4 + "30" * 8 + "60" * 6
-REAL_PLAN = {"Time_prg": "0", **{f"DayPrg_{i}": DAY for i in range(7)}}
+# The real plan, as backed up from the heater on 10.12.2026 (GET /auto/raw-temperatures),
+# digit for digit: every day 06-10 and 18-24 at 60 C, base 30 C. Two digits per hour.
+REAL_PLAN = {
+    "Time_prg": "0",
+    "DayPrg_0": "303030303030606060603030303030303030606060606060",
+    "DayPrg_1": "303030303030606060603030303030303030606060606060",
+    "DayPrg_2": "303030303030606060603030303030303030606060606060",
+    "DayPrg_3": "303030303030606060603030303030303030606060606060",
+    "DayPrg_4": "303030303030606060603030303030303030606060606060",
+    "DayPrg_5": "303030303030606060603030303030303030606060606060",
+    "DayPrg_6": "303030303030606060603030303030303030606060606060",
+}
+DAY = REAL_PLAN["DayPrg_0"]
 STATUS = {"T_Avg": "50", "Cmd": "17", "T_set_min": "20", "T_set_max": "70"}
 
 

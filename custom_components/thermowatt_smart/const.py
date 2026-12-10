@@ -114,6 +114,9 @@ DEFAULT_ELEMENT_KW: Final = 3.6
 # Each read is one counted request (kind "schedule").
 SCHEDULE_REFRESH_INTERVAL: Final = 6 * 3600
 SCHEDULE_RETRY_INTERVAL: Final = 1800
+# After a change that moved Tcomfort but could not write the plan, the plan is
+# read again this soon (seconds) to show what the heater really has.
+SCHEDULE_PARTIAL_RECHECK_DELAY: Final = 180
 
 # Holiday ("away") mode. Choosing the "holiday" operation mode sets it for this
 # many days (options flow); the set_holiday service takes an end date, at most

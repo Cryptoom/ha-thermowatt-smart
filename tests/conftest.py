@@ -329,6 +329,7 @@ def _install_stand_ins() -> None:
         "homeassistant.util.dt",
         now=lambda: datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Nicosia")),
         utcnow=lambda: datetime.datetime.now(datetime.timezone.utc),
+        as_local=lambda value: value.astimezone(zoneinfo.ZoneInfo("Europe/Nicosia")),
         utc_from_timestamp=lambda stamp: datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc),
     )
     _module("homeassistant.helpers.device_registry", DeviceInfo=dict)
