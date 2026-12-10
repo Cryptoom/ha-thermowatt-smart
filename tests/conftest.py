@@ -345,3 +345,8 @@ def water_heater():
 @pytest.fixture(scope="session")
 def config_flow():
     return load("config_flow")
+
+
+@pytest.fixture(scope="session")
+def schedule():
+    return load("schedule")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import timedelta
 import functools
 import logging
@@ -11,7 +12,12 @@ import time
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
@@ -41,8 +47,18 @@ from .const import (
     QUOTA_PROBE_INTERVAL,
     QUOTA_RESUME_MARGIN,
     REQUEST_LOG_SAVE_DELAY,
+    SCHEDULE_REFRESH_INTERVAL,
+    SCHEDULE_RETRY_INTERVAL,
 )
 from .quota import LEVEL_HARD, LEVEL_OK, QuotaThresholds, command_refusal, thresholds_from_options
+from .schedule import (
+    Plan,
+    SchedulePlanError,
+    ScheduleState,
+    limits_from_status,
+    parse_plan,
+    time_prg_for,
+)
 
 _LOGGER = logging.getLogger(__name__)
 RATE_LIMIT_ISSUE = "rate_limited"
@@ -159,6 +175,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._next_probe: float | None = None
         # Commands re-check the limit under this lock right before they send.
         self._command_lock = threading.Lock()
+        # The weekly plan of each heater, and the timer of its pending confirm read.
+        self.schedules: dict[str, ScheduleState] = {serial: ScheduleState() for serial in self.devices}
+        self._schedule_confirms: dict[str, object] = {}
         # Save the request log (debounced) after every request, so a restart
         # doesn't forget what was already spent today.
         client.on_request = self._request_logged
@@ -216,6 +235,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             if callable(pending.cancel_confirm):
                 pending.cancel_confirm()
         self._pending.clear()
+        for cancel in self._schedule_confirms.values():
+            if callable(cancel):
+                cancel()
+        self._schedule_confirms.clear()
         await super().async_shutdown()
         if self._store is not None:
             await self._store.async_save(self.client.export_log())
@@ -328,6 +351,181 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             return False
         self._next_probe = now + QUOTA_PROBE_INTERVAL
         return True
+
+    # ------------------------------------------------------------------ weekly schedule
+
+    def _guarded(self, command: str, func, *args):
+        """From a worker thread: (refusal, None) if the quota forbids `command`, else (None, func(*args)).
+
+        The limit is read again under the lock, right before the request, as
+        in `send_command`. Reads of the plan are commands for this purpose:
+        both are refused at the soft and the hard lock.
+        """
+        with self._command_lock:
+            if (refusal := self.command_refusal(command)) is not None:
+                return refusal, None
+            return None, func(*args)
+
+    def _schedule_room_refusal(self, needed: int) -> str | None:
+        """Why a change that takes `needed` requests may not start now, or None.
+
+        It must finish below the soft lock, or its last step would be refused
+        after the first ones went out (a changed Tcomfort and an unchanged plan).
+        """
+        sent, limits = self.quota_sent(), self.quota_limits
+        if sent + needed <= limits.soft:
+            return None
+        return (
+            f"{sent} requests went to Thermowatt in the last 24 hours. Changing the schedule "
+            f"takes up to {needed} and has to finish below the soft limit of {limits.soft}. "
+            "Try later or use the app."
+        )
+
+    def _schedule_failed(self, state: ScheduleState, message: str, now: float) -> ScheduleState:
+        if not state.stale:
+            _LOGGER.warning("Could not read the Thermowatt schedule: %s", message)
+        state.stale = True
+        state.error = message
+        state.next_try = now + SCHEDULE_RETRY_INTERVAL
+        self.async_update_listeners()
+        return state
+
+    async def async_read_schedule(self, serial: str, *, expected: Plan | None = None) -> ScheduleState:
+        """Read one heater's plan (one request) and remember it if it is valid.
+
+        An empty or invalid reply never replaces the remembered plan: it is
+        kept and flagged stale. With `expected`, the read after a write also
+        says whether the heater shows what was written (`mismatch`).
+        """
+        state = self.schedules[serial]
+        if self.rate_limited:
+            return state
+        now = time.time()
+        try:
+            refusal, raw = await self.hass.async_add_executor_job(
+                self._guarded, "schedule_read", self.client.get_schedule, serial
+            )
+        except ThermowattApiError as err:
+            return self._schedule_failed(state, str(err), now)
+        finally:
+            self.async_update_quota_state()
+        if refusal is not None:
+            state.next_try = now + SCHEDULE_RETRY_INTERVAL
+            return state
+        low, high = limits_from_status((self.data or {}).get(serial))
+        try:
+            plan = parse_plan(raw, low, high)
+        except SchedulePlanError as err:
+            return self._schedule_failed(state, str(err), now)
+        state.plan, state.read_at, state.stale, state.error = plan, now, False, None
+        state.next_try = now + SCHEDULE_REFRESH_INTERVAL
+        if expected is not None:
+            state.mismatch = plan.days != expected.days
+            if state.mismatch:
+                _LOGGER.warning(
+                    "The Thermowatt heater %s does not show the schedule that was just written; "
+                    "the app may have changed it at the same time", serial,
+                )
+        self.async_update_listeners()
+        return state
+
+    def _local_now(self):
+        """Now in Home Assistant's time zone (overridden in tests)."""
+        from homeassistant.util import dt as dt_util
+
+        return dt_util.now()
+
+    async def async_write_plan(
+        self,
+        serial: str,
+        change: Callable[[Plan], Plan],
+        *,
+        tcomfort: int | None = None,
+        time_prg: str | None = None,
+    ) -> bool:
+        """Write a changed weekly plan; False if nothing needed to change.
+
+        The change is built on a plan read right before (so another day the
+        app just edited is kept), checked, and only then sent. A plan that
+        reads back empty or invalid is never written over. Every request goes
+        through the quota guard and nothing starts that could not finish below
+        the soft lock. `tcomfort` is the app's way of changing the hold
+        temperature: POST /tcomfort first, and `change` then moves the hours
+        that held the old value. `time_prg` defaults to the local minute of
+        the week, like the app.
+        """
+        state = self.schedules[serial]
+        if self.rate_limited:
+            raise HomeAssistantError(
+                "Thermowatt is rate limiting this account; the schedule can't be changed "
+                "until a status poll succeeds again. Try later or use the app."
+            )
+        needed = 3 if tcomfort is not None else 2
+        if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
+            raise HomeAssistantError(refusal)
+        try:
+            refusal, raw = await self.hass.async_add_executor_job(
+                self._guarded, "schedule", self.client.get_schedule, serial
+            )
+            if refusal is not None:
+                raise HomeAssistantError(refusal)
+            low, high = limits_from_status((self.data or {}).get(serial))
+            try:
+                fresh = parse_plan(raw, low, high)
+            except SchedulePlanError as err:
+                self._schedule_failed(state, str(err), time.time())
+                raise HomeAssistantError(f"{err}. Nothing was written.") from err
+            state.plan, state.read_at, state.stale, state.error = fresh, time.time(), False, None
+            try:
+                new_plan = change(fresh)
+            except SchedulePlanError as err:
+                raise ServiceValidationError(str(err)) from err
+            hold_changes = tcomfort is not None and tcomfort != fresh.base_temperature
+            if new_plan.days == fresh.days and not hold_changes:
+                return False
+            if hold_changes:
+                refusal, _ = await self.hass.async_add_executor_job(
+                    self._guarded, "tcomfort", self.client.set_tcomfort, serial, tcomfort
+                )
+                if refusal is not None:
+                    raise HomeAssistantError(refusal)
+            if time_prg is None:
+                time_prg = time_prg_for(self._local_now())
+            payload = new_plan.payload(time_prg)
+            try:
+                refusal, _ = await self.hass.async_add_executor_job(
+                    self._guarded, "schedule", self.client.set_schedule, serial, payload
+                )
+                if refusal is not None:
+                    raise HomeAssistantError(refusal)
+            except (SchedulePlanError, ThermowattApiError, HomeAssistantError) as err:
+                if hold_changes:
+                    raise HomeAssistantError(
+                        f"The hold temperature was changed to {tcomfort} °C but writing the plan "
+                        f"failed ({err}). Run the change again."
+                    ) from err
+                if isinstance(err, SchedulePlanError):
+                    raise HomeAssistantError(f"{err}. Nothing was written.") from err
+                raise
+        except ThermowattApiError as err:
+            raise HomeAssistantError(f"Thermowatt schedule request failed: {err}") from err
+        finally:
+            self.async_update_quota_state()
+        written = Plan(new_plan.days, payload["Time_prg"])
+        # Shown as written; the confirm read some seconds later is the truth.
+        state.plan, state.read_at, state.stale, state.error, state.mismatch = written, time.time(), False, None, False
+        self.async_update_listeners()
+        previous = self._schedule_confirms.pop(serial, None)
+        if callable(previous):
+            previous()
+        self._schedule_confirms[serial] = async_call_later(
+            self.hass, CONFIRM_POLL_DELAY, functools.partial(self._async_confirm_schedule, serial, written)
+        )
+        return True
+
+    async def _async_confirm_schedule(self, serial: str, expected: Plan, _now: object = None) -> None:
+        self._schedule_confirms.pop(serial, None)
+        await self.async_read_schedule(serial, expected=expected)
 
     # ------------------------------------------------------------------ delayed confirmation
 

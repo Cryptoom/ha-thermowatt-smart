@@ -99,3 +99,9 @@ CONF_MAX_SETPOINT: Final = "max_setpoint"
 # Thermann's electric models commonly use a 3.6 kW element.
 CONF_ELEMENT_KW: Final = "element_kw"
 DEFAULT_ELEMENT_KW: Final = 3.6
+
+# The weekly plan is read once at start, after every write, then at most this
+# often (seconds); a failed read is retried no sooner than the retry interval.
+# Each read is one counted request (kind "schedule").
+SCHEDULE_REFRESH_INTERVAL: Final = 6 * 3600
+SCHEDULE_RETRY_INTERVAL: Final = 1800

@@ -39,6 +39,7 @@ from typing import Any, Callable
 import requests
 
 from .const import API_KEY, BASE_URL
+from .schedule import validate_payload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ _HOLIDAY_DAYS = 30
 _APP_IDENTITY = {"app": "MyThermowatt", "platform": "iOS", "lang": "en"}
 
 # Request kinds counted for the "API requests (24 h)" sensor.
-REQUEST_KINDS = ("status", "token_renewal", "login", "command", "device_list")
+REQUEST_KINDS = ("status", "token_renewal", "login", "command", "device_list", "schedule")
 _DAY = 86400
 
 
@@ -64,6 +65,8 @@ def _request_kind(method: str, url: str) -> str:
         return "login"
     if endpoint == "user-info":
         return "device_list"
+    if endpoint == "raw-temperatures":
+        return "schedule"  # the weekly plan, read or written
     return "command" if method == "POST" else "device_list"
 
 
@@ -491,3 +494,27 @@ class ThermowattClient:
             "POST", _BARE_MODE_ENDPOINTS[mode], serial=serial,
             headers={"Content-Type": "text/plain"}, data="",
         )
+
+    def get_schedule(self, serial: str) -> dict[str, Any]:
+        """The raw weekly plan: Time_prg and DayPrg_0 (Monday) to DayPrg_6 (see schedule.py).
+
+        Whether it is a usable plan is for `schedule.parse_plan` to say; after
+        an offline phase the cloud has answered with empty days.
+        """
+        result = self._result(self._request("GET", "/auto/raw-temperatures", serial=serial))
+        return result if isinstance(result, dict) else {}
+
+    def set_schedule(self, serial: str, payload: dict[str, str]) -> None:
+        """Write the whole weekly plan (the API takes all seven days at once).
+
+        Refuses before any request unless every day is exactly 48 digits: an
+        empty or short plan in the cloud would switch the schedule off.
+        """
+        validate_payload(payload)
+        result = self._result(self._request("POST", "/auto/raw-temperatures", serial=serial, json=dict(payload)))
+        if result is False:
+            raise ThermowattApiError(f"The heater {serial} refused the new schedule")
+
+    def set_tcomfort(self, serial: str, temp_c: int) -> None:
+        """The temperature auto mode holds outside its heating windows (the app's "Tcomfort AUTO")."""
+        self._request("POST", "/tcomfort", serial=serial, json={"tcomfort": int(temp_c)})
