@@ -314,3 +314,27 @@ def apply_changes(
                 raise SchedulePlanError(f"{index} is not a weekday")
             rows[index] = list(windows_to_hours(windows, new_base, temperature))
     return Plan(tuple(tuple(row) for row in rows), plan.time_prg)
+
+
+def in_comfort_window(plan: Plan, local_now: dt.datetime) -> bool:
+    """True while the plan holds this hour above its base (hold) temperature."""
+    return plan.days[local_now.weekday()][local_now.hour] > plan.base_temperature
+
+
+def adaptive_seconds(
+    plans: list[Plan | None],
+    local_now: dt.datetime,
+    *,
+    inside: int,
+    outside: int,
+    fallback: int,
+) -> int:
+    """Poll interval for the current hour.
+
+    `inside` while any heater is in a comfort window, `outside` otherwise.
+    Without a valid plan for every heater nothing is known about the hour,
+    so the configured `fallback` applies.
+    """
+    if not plans or any(plan is None for plan in plans):
+        return fallback
+    return inside if any(in_comfort_window(plan, local_now) for plan in plans) else outside

@@ -37,6 +37,11 @@ from .const import (
     CONF_APP_VERSION,
     CONF_DEVICE_UUID,
     CONF_DEVICES,
+    ADAPTIVE_AFTER_COMMAND_SECONDS,
+    ADAPTIVE_AFTER_COMMAND_WINDOW,
+    ADAPTIVE_INSIDE_SECONDS,
+    ADAPTIVE_OUTSIDE_SECONDS,
+    CONF_ADAPTIVE_POLL,
     CONF_HOLIDAY_DAYS,
     CONF_POLL_INTERVAL,
     CONF_REFRESH_TOKEN,
@@ -61,6 +66,7 @@ from .schedule import (
     Plan,
     SchedulePlanError,
     ScheduleState,
+    adaptive_seconds,
     limits_from_status,
     parse_plan,
     time_prg_for,
@@ -169,7 +175,11 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         )
         self.client: ThermowattClient = client
         # Refresh the token early enough that one poll lands before expiry.
-        client.refresh_margin = self._base_interval.total_seconds() + 60
+        self._adaptive = bool(entry.options.get(CONF_ADAPTIVE_POLL, False))
+        self._fast_until = 0.0
+        # The slowest interval in use decides how early a token must be renewed.
+        slowest = max(self._base_interval.total_seconds(), ADAPTIVE_OUTSIDE_SECONDS if self._adaptive else 0)
+        client.refresh_margin = slowest + 60
         self.devices = {d["seriale"]: d.get("nome", "Boiler") for d in devices if d.get("seriale")}
         # /user-info "type", e.g. "TMEC"; shown as the model ID on the device page.
         self.device_types = {d["seriale"]: d.get("type") for d in devices if d.get("seriale")}
@@ -209,6 +219,32 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     def base_interval(self) -> timedelta:
         """The configured poll interval, without any backoff."""
         return self._base_interval
+
+    def normal_interval(self) -> timedelta:
+        """The interval between polls when nothing is wrong.
+
+        The configured one, unless adaptive polling is on: then 60 s for a few
+        minutes after a command, 180 s inside a comfort window and 480 s
+        outside. Above the "ok" quota level the slow interval is used and
+        there are no fast polls, so adaptive polling never makes a tight
+        quota worse. Without a plan for every heater the configured interval
+        applies.
+        """
+        if not self._adaptive:
+            return self._base_interval
+        if self.quota_level() != LEVEL_OK:
+            return timedelta(seconds=ADAPTIVE_OUTSIDE_SECONDS)
+        if time.time() < self._fast_until:
+            return timedelta(seconds=ADAPTIVE_AFTER_COMMAND_SECONDS)
+        plans = [self.schedules[serial].plan if serial in self.schedules else None for serial in self.devices]
+        seconds = adaptive_seconds(
+            plans,
+            self._local_now(),
+            inside=ADAPTIVE_INSIDE_SECONDS,
+            outside=ADAPTIVE_OUTSIDE_SECONDS,
+            fallback=int(self._base_interval.total_seconds()),
+        )
+        return timedelta(seconds=seconds)
 
     @property
     def _issue_id(self) -> str:
@@ -599,6 +635,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if previous is not None and callable(previous.cancel_confirm):
             previous.cancel_confirm()
         pending = _PendingCommand(expected=dict(changes))
+        self._fast_until = time.time() + ADAPTIVE_AFTER_COMMAND_WINDOW
         pending.cancel_confirm = async_call_later(
             self.hass, CONFIRM_POLL_DELAY, functools.partial(self._async_confirm, serial)
         )
@@ -739,9 +776,11 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             )
             self.update_interval = timedelta(seconds=pause)
             return data
-        if self.update_interval != self._base_interval:
-            _LOGGER.info("Thermowatt poll recovered; back to %s interval", self._base_interval)
-            self.update_interval = self._base_interval
+        normal = self.normal_interval()
+        if self.update_interval != normal:
+            if not self._adaptive or (self.update_interval or normal) > normal:
+                _LOGGER.info("Thermowatt poll recovered; back to %s interval", normal)
+            self.update_interval = normal
         return data
 
 

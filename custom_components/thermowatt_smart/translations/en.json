@@ -50,6 +50,7 @@
         "data": {
           "element_kw": "Heating element power (kW)",
           "poll_interval": "Poll interval (seconds)",
+          "adaptive_poll": "Adaptive polling",
           "max_setpoint": "Highest manual temperature (°C, optional)",
           "holiday_days": "Holiday length from the mode picker (days)",
           "quota_warn": "Request warning at (per 24 h)",
@@ -59,6 +60,7 @@
         "data_description": {
           "element_kw": "Used only to estimate energy use from heating time.",
           "poll_interval": "240-3600. The daily request quota is about 400 and is shared with the app, so don't go lower. 300 or more is recommended.",
+          "adaptive_poll": "Off by default. On: every 180 s inside a comfort window of the weekly plan, every 480 s outside it, every 60 s for 5 minutes after a command. The poll interval above is then only used until a plan has been read. Needs the daily request budget in the README; with more than about 8 comfort hours a day it sends more requests than 300 s. At the warning level of the request quota it falls back to 480 s.",
           "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint (but never less than the heater's own minimum). The app and the auto schedule are not limited by it.",
           "holiday_days": "How many days choosing the Holiday mode lasts. 1-60, default 14. The heater returns to its schedule by itself afterwards. To pick an end date, use the thermowatt_smart.set_holiday service.",
           "quota_warn": "Shows a Repairs notice and sets the API requests sensor's quota_level to warn. Nothing is refused yet. Default 370.",

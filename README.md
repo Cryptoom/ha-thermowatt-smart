@@ -77,7 +77,7 @@ One device per heater on your account, with:
 - Current and target temperature, with the allowed range read from the heater itself (20-70 °C on a Thermann Smart Electric)
 - Operation modes: Off, Eco, Manual, Auto, Holiday (`off`, `eco`, `manual`, `auto`, `holiday` in automations). "Off" is recognised whichever mode the heater was turned off from.
 - Target temperature shows what the heater is aiming for **right now**: your setpoint in manual; in auto, the schedule temperature during scheduled hours and the "T comfort auto" temperature outside them
-- The temperature control is only offered in **manual** mode. The Thermowatt API sets the temperature through manual mode, so changing it in any other mode would also switch the heater to manual and off its schedule. To change it, switch to manual first. The auto schedule and its temperatures are changed in the app.
+- The temperature control is only offered in **manual** mode. The Thermowatt API sets the temperature through manual mode, so changing it in any other mode would also switch the heater to manual and off its schedule. To change it, switch to manual first. The weekly plan is changed with the `thermowatt_smart.set_schedule` service (see below) or in the app.
 - Switching to manual uses the manual setpoint the heater itself reports. If it hasn't reported one, the switch is refused rather than sending a guessed temperature; switch in the app instead or try again after the next update.
 - Optional cap under Configure, "Highest manual temperature": Home Assistant then never sends a higher manual setpoint (a cap below the heater's own minimum counts as that minimum). Setting a temperature above it is refused, and switching to manual sends the cap if the heater's own manual setpoint is higher. Leave the field empty for no cap. It only limits what Home Assistant sends: the app and the auto schedule can still use higher temperatures.
 - Mode and temperature changes show in Home Assistant as soon as the heater's cloud accepts them; the next poll then shows what the heater actually reports. In eco, auto and holiday the target temperature updates at that poll, because it comes from the heater.
@@ -89,6 +89,7 @@ One device per heater on your account, with:
 - `Ambient temperature` (diagnostic)
 - `Wi-Fi signal` in dBm (diagnostic, disabled by default; enable it in the entity settings)
 - `API requests (24 h)` (diagnostic) - requests this integration sent to the Thermowatt cloud in the last 24 hours, split into status polls, token renewals, logins, commands and device-list fetches. Counted locally (costs nothing); the log is kept across restarts (`counting_since`, `full_day`). Compare it with the app's daily-limit warnings.
+- `Schedule` - the heating windows of today (for example `06:00-10:00, 18:00-24:00`), with every weekday as an attribute (`monday` to `sunday`), the hold temperature (`base_temperature`), the comfort temperature, `read_at`, `stale` and `confirmed`. It stays unavailable until the plan has been read once.
 - `Time remaining` in minutes (diagnostic) - appears to be the heater's estimate of time left to reach the target while heating; 0 when idle
 
 **Binary sensors**
@@ -101,7 +102,20 @@ One device per heater on your account, with:
 
 On Home Assistant 2026.3 and later the integration shows the Thermowatt logo, with a light version for dark themes. The device page also shows the heater and Wi-Fi module firmware versions, and offers **Download diagnostics** for bug reports (email, tokens, serial numbers and names are removed).
 
-Everything comes from one `/status` request per heater per poll; extra entities don't add requests.
+Everything but the weekly plan comes from one `/status` request per heater per poll; extra entities don't add requests. The weekly plan is read once at start, again after every change and then every 6 hours (every 30 minutes while it could not be read), about 4 requests a day, all counted in the `API requests (24 h)` sensor.
+
+## Weekly schedule and holiday
+
+The heater's weekly plan has one temperature for every full hour of every weekday, so windows are whole hours (`06:00-10:00`, not `06:30-10:00`). Hours outside every window hold the plan's base temperature ("T comfort").
+
+**`thermowatt_smart.set_schedule`** - give the weekdays to change (`monday` to `sunday`) as windows, for example `06:00-10:00, 18:00-24:00` or a list of such strings. `none` clears a weekday. Weekdays you leave out keep what the heater has. Optional `window_temperature` (20-70, default: the highest temperature already in the plan) and `tcomfort` (the base temperature, 20-70). The service reads the plan first, changes only what you gave, checks the whole plan and writes it, then reads it back about 20 seconds later (`confirmed` on the `Schedule` sensor). It costs 2 requests (3 with `tcomfort`) plus the read-back. Safety:
+
+- A plan is only written if all 7 days are exactly 24 whole hours (48 digits). A plan that reads back empty or incomplete is never written over, and nothing is sent if your input is invalid.
+- It counts as a command: refused at the soft and the hard request lock, and also when there isn't room left below the soft lock to finish all its requests.
+- `tcomfort` is changed the way the app does it: first the new value, then the plan is rewritten with the hours that held the old value moved to the new one.
+- Not supported: half hours, a window that crosses midnight (write two days instead), several different temperatures within one service call (change `window_temperature` per call).
+
+**`thermowatt_smart.set_holiday`** - holiday mode until an end date (`end`, after today and at most 60 days ahead). The heater returns to its schedule by itself; choosing Auto ends it early. While it lasts, the water heater has a `holiday_until` attribute. Choosing the Holiday mode in the mode picker uses a default length (14 days, **Configure**, "Holiday length", 1-60 days). Refused at the soft and the hard request lock.
 
 ## Polling and rate limits
 
@@ -118,6 +132,24 @@ Thermowatt's cloud has an undocumented **daily request quota**, shared with the 
 - Saves the session tokens, so restarting Home Assistant doesn't send a new login.
 - Renews the session token shortly **before** it expires (it lasts about 30 minutes), instead of waiting for a request to be rejected. At 300 s polling that's about 340 requests a day instead of about 385. If the token's expiry can't be read, it falls back to renewing after a rejection.
 - Does not store your password. If the session can't be refreshed (for example after a long outage), Home Assistant shows a **Re-authenticate** prompt and you enter it again.
+
+### Adaptive polling (option, off by default)
+
+Under **Configure**, "Adaptive polling" replaces the fixed interval with one that follows the weekly plan: **180 s** while a comfort window is running, **480 s** outside it, and **60 s for 5 minutes** after a command, so a change shows up quickly. Until a plan has been read, and for any heater without one, the configured interval is used. Above the "ok" quota level (from the warning level on) it uses 480 s and no fast polls, so it can't push a tight budget over its limits. Token renewal is planned for the slowest interval.
+
+It is not always cheaper. With one heater and *C* comfort hours a day, status polls per day are 20 *C* + 7.5 (24 - *C*) = 180 + 12.5 *C*. Add about 48 token renewals and 4 plan reads:
+
+| Comfort hours a day | Status polls | In total | Against 300 s (340) |
+|---|---|---|---|
+| 0 | 180 | 232 | 108 fewer |
+| 4 | 230 | 282 | 58 fewer |
+| 6 | 255 | 307 | 33 fewer |
+| 8 | 280 | 332 | 8 fewer |
+| 10 (06-10 and 18-24 as in a typical plan) | 305 | 357 | 17 more |
+| 12 | 330 | 382 | 42 more |
+| 16 | 380 | 432 | 92 more |
+
+Break-even is at about 8.6 comfort hours. Every command adds 2 requests (command and confirm read) and about 4 extra polls in the fast phase. The guard is the same as before: the warning at 370 slows polling to 480 s, the soft lock at 390 limits commands to `auto` and `off`, and the hard lock at 400 pauses everything. The guard keeps the integration's own count near the limits, but with a typical 10 hour plan and one heater the headroom for the app is about 40 requests a day, less than with the default. With two heaters double the polls: adaptive polling only fits if both have short plans. Keep the default if you use the app a lot.
 
 ### Request quota steps
 

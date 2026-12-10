@@ -21,6 +21,7 @@ from .const import (
     CONF_ELEMENT_KW,
     CONF_HOLIDAY_DAYS,
     CONF_MAX_SETPOINT,
+    CONF_ADAPTIVE_POLL,
     CONF_POLL_INTERVAL,
     CONF_QUOTA_HARD,
     CONF_QUOTA_SOFT,
@@ -309,6 +310,7 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
         form = vol.Schema({
             vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
             vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
+            vol.Required(CONF_ADAPTIVE_POLL, default=bool(current.get(CONF_ADAPTIVE_POLL, False))): bool,
             # Optional and without a default: an emptied field is left out
             # of the saved options, which removes the cap again.
             vol.Optional(CONF_MAX_SETPOINT, description=shown_cap): vol.All(

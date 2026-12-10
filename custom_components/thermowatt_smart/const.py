@@ -60,6 +60,15 @@ QUOTA_RESUME_MARGIN: Final = 5
 # /status still showed the previous mode). After a command the displayed mode
 # is held until this many seconds later, when one confirm poll reads the truth.
 CONFIRM_POLL_DELAY: Final = 20
+
+# Adaptive polling (an option, off by default): poll faster while a comfort
+# window is running, slower outside it, and fast for a few minutes after a
+# command. The seconds below replace the poll interval while it is on.
+CONF_ADAPTIVE_POLL: Final = "adaptive_poll"
+ADAPTIVE_INSIDE_SECONDS: Final = 180
+ADAPTIVE_OUTSIDE_SECONDS: Final = 480
+ADAPTIVE_AFTER_COMMAND_SECONDS: Final = 60
+ADAPTIVE_AFTER_COMMAND_WINDOW: Final = 300
 # The request log is written to storage this many seconds after the last change.
 REQUEST_LOG_SAVE_DELAY: Final = 30
 
