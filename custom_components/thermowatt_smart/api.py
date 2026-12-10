@@ -255,6 +255,11 @@ class ThermowattClient:
             return False
         if resp.status_code == 200:
             return self._store_tokens(resp, on_error=None)
+        if resp.status_code >= 500:
+            # The cloud is failing, not rejecting the session: a transient
+            # error like a network failure, so the caller backs off and
+            # retries instead of asking the user to sign in again.
+            raise ThermowattApiError(f"Token refresh failed: HTTP {resp.status_code}")
         _LOGGER.debug("Token refresh failed: HTTP %s", resp.status_code)
         return False
 
@@ -276,9 +281,10 @@ class ThermowattClient:
     def _refresh_early_locked(self) -> None:
         """Refresh before expiry if the token says it's due. Caller holds the lock.
 
-        A failed refresh is not fatal: the request goes ahead with the current
+        A refused refresh is not fatal: the request goes ahead with the current
         token and the 401 path handles it. A rate limit propagates, so nothing
-        more is sent while the quota is exhausted.
+        more is sent while the quota is exhausted; so does a network or server
+        error, which fails this request and is retried after the backoff.
         """
         expiry = _jwt_expiry(self._access_token)
         if expiry is None:
