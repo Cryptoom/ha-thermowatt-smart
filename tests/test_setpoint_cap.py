@@ -184,3 +184,22 @@ def test_options_form_shows_the_saved_cap(config_flow):
 
     shown = {str(key): key.description for key in form.schema}
     assert shown["max_setpoint"] == {"suggested_value": 60}
+
+
+def test_options_form_suggests_nothing_without_a_saved_cap(config_flow):
+    form = options_form(config_flow, {})
+
+    shown = {str(key): key.description for key in form.schema}
+    assert shown["max_setpoint"] is None
+
+
+def test_a_cap_below_the_heater_minimum_becomes_that_minimum(water_heater):
+    client = Client()
+    entity = heater(
+        water_heater, options={"max_setpoint": 35}, client=client, Cmd="17", T_SetPoint="70", T_set_min="40"
+    )
+
+    asyncio.run(entity.async_set_operation_mode("manual"))
+
+    assert entity.max_temp == 40
+    assert client.sent == [("mode", SERIAL, "manual", 40)]

@@ -180,7 +180,10 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
                 "until a status poll succeeds again. Try later or use the app."
             )
         sent = self.coordinator.client.request_counts()["total"]
-        if sent >= COMMAND_QUOTA_GUARD:
+        # Per heater: every heater adds its own status polls, and whether the
+        # quota grows with them is unknown, so the guard must not be what
+        # blocks an account with several heaters.
+        if sent >= COMMAND_QUOTA_GUARD * max(1, len(self.coordinator.devices)):
             # Close to the daily quota: keep what is left for status polls.
             raise HomeAssistantError(
                 f"{sent} requests went to Thermowatt in the last 24 hours, close to "

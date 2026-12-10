@@ -253,14 +253,16 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
             # interval actually in use so it can be saved unchanged.
             interval = max(current.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL), MIN_POLL_INTERVAL)
             interval_range = vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)
+            cap = current.get(CONF_MAX_SETPOINT)
+            shown_cap = None if cap is None else {"suggested_value": cap}
             form = vol.Schema({
                 vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
                 vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
                 # Optional and without a default: an emptied field is left out
                 # of the saved options, which removes the cap again.
-                vol.Optional(
-                    CONF_MAX_SETPOINT, description={"suggested_value": current.get(CONF_MAX_SETPOINT)}
-                ): vol.All(vol.Coerce(int), vol.Range(min=MIN_TEMP)),
+                vol.Optional(CONF_MAX_SETPOINT, description=shown_cap): vol.All(
+                    vol.Coerce(int), vol.Range(min=MIN_TEMP)
+                ),
             })
             return self.async_show_form(step_id="init", data_schema=form)
         return self.async_create_entry(title="", data=user_input)

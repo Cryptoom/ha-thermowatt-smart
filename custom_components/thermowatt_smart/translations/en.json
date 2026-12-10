@@ -55,7 +55,7 @@
         "data_description": {
           "element_kw": "Used only to estimate energy use from heating time.",
           "poll_interval": "240-3600. The account's daily request quota is about 500 and is shared with the app, so don't go lower. 300 or more is recommended.",
-          "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint. The app and the auto schedule are not limited by it."
+          "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint (but never less than the heater's own minimum). The app and the auto schedule are not limited by it."
         }
       }
     }

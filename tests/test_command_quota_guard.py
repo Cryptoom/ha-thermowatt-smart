@@ -67,3 +67,17 @@ def test_guard_leaves_room_for_a_day_of_polls_at_the_shortest_interval(const):
     # and below the ~469 requests other projects saw rejected.
     polls_and_renewals = 86400 // const.MIN_POLL_INTERVAL + 48
     assert polls_and_renewals < const.COMMAND_QUOTA_GUARD < 469
+
+
+def test_guard_scales_with_the_number_of_heaters(water_heater, const):
+    # Two heaters at 300 s already send more polls a day than the guard for
+    # one; the guard must not be what blocks such an account.
+    client = Client(total=const.COMMAND_QUOTA_GUARD * 2 - 1)
+    entity = heater(water_heater, client=client)
+    entity.coordinator.devices["S2"] = "Second heater"
+
+    asyncio.run(entity.async_set_operation_mode("off"))
+    assert client.sent == [("mode", SERIAL, "off", 55)]
+
+    client.total = const.COMMAND_QUOTA_GUARD * 2
+    refused(entity.async_set_operation_mode("auto"))

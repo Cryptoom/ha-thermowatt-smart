@@ -1,6 +1,10 @@
 """Token refresh: what each kind of reply does to a normal request."""
 from __future__ import annotations
 
+import base64
+import json
+import time
+
 import pytest
 
 
@@ -59,10 +63,24 @@ def test_rejected_refresh_asks_for_sign_in(api, status_code):
     assert client.tokens == ("access", "refresh")
 
 
+def proven(api, session):
+    """A client whose session has worked once: one good request first."""
+    session.replies["status"].insert(0, Reply(200, READING))
+    client = client_with(api, session)
+    client.get_status("serial")
+    session.asked.clear()
+    return client
+
+
+def expiring_token(seconds: float) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + seconds}).encode())
+    return f"header.{payload.decode().rstrip('=')}.signature"
+
+
 @pytest.mark.parametrize("status_code", [500, 502, 503, 504])
 def test_server_error_on_refresh_is_transient_not_a_sign_in_request(api, status_code):
     session = Session(status=[Reply(401)], refresh=[Reply(status_code)])
-    client = client_with(api, session)
+    client = proven(api, session)
 
     with pytest.raises(api.ThermowattApiError) as raised:
         client.get_status("serial")
@@ -73,6 +91,75 @@ def test_server_error_on_refresh_is_transient_not_a_sign_in_request(api, status_
     assert not isinstance(raised.value, (api.ThermowattAuthError, api.ThermowattRateLimitError))
     assert session.asked == ["status", "refresh"]
     assert client.tokens == ("access", "refresh")
+
+
+def test_server_error_on_refresh_right_after_a_restart_asks_for_sign_in(api):
+    # A new client has not seen the session work. Setup is retried by Home
+    # Assistant for as long as it fails, so here a failing refresh must end
+    # in a sign-in request, not in a retry loop that spends the quota.
+    session = Session(status=[Reply(401)], refresh=[Reply(503)])
+    client = client_with(api, session)
+
+    with pytest.raises(api.ThermowattAuthError):
+        client.get_status("serial")
+
+
+def test_server_errors_on_refresh_stop_being_transient_after_the_budget(api):
+    budget = api._REFRESH_SERVER_ERROR_BUDGET
+    session = Session(status=[Reply(401)] * (budget + 1), refresh=[Reply(503)] * (budget + 1))
+    client = proven(api, session)
+
+    for _ in range(budget):
+        with pytest.raises(api.ThermowattApiError) as raised:
+            client.get_status("serial")
+        assert not isinstance(raised.value, api.ThermowattAuthError)
+    with pytest.raises(api.ThermowattAuthError):
+        client.get_status("serial")
+
+
+def test_a_good_request_refills_the_budget(api):
+    budget = api._REFRESH_SERVER_ERROR_BUDGET
+    faults = [Reply(401)] * budget + [Reply(200, READING), Reply(401)]
+    session = Session(status=faults, refresh=[Reply(503)] * (budget + 1))
+    client = proven(api, session)
+
+    for _ in range(budget):
+        with pytest.raises(api.ThermowattApiError):
+            client.get_status("serial")
+    client.get_status("serial")
+    with pytest.raises(api.ThermowattApiError) as raised:
+        client.get_status("serial")
+    assert not isinstance(raised.value, api.ThermowattAuthError)
+
+
+def test_server_error_on_early_refresh_goes_ahead_with_the_valid_token(api):
+    session = Session(status=[Reply(200, READING)], refresh=[Reply(503)])
+    client = proven(api, session)
+    client._access_token = expiring_token(30)
+
+    assert client.get_status("serial") == {"T_Avg": "50"}
+    assert session.asked == ["refresh", "status"]
+
+
+def test_rate_limit_on_early_refresh_sends_nothing_more(api):
+    session = Session(status=[Reply(200, READING)], refresh=[Reply(429)])
+    client = proven(api, session)
+    client._access_token = expiring_token(30)
+
+    with pytest.raises(api.ThermowattRateLimitError):
+        client.get_status("serial")
+    assert session.asked == ["refresh"]
+
+
+def test_early_refresh_is_not_repeated_within_its_spacing(api):
+    session = Session(status=[Reply(200, READING), Reply(200, READING)], refresh=[Reply(503)])
+    client = proven(api, session)
+    client._access_token = expiring_token(30)
+
+    client.get_status("serial")
+    client.get_status("serial")
+
+    assert session.asked == ["refresh", "status", "status"]
 
 
 def test_refresh_rate_limit_still_backs_off(api):

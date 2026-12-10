@@ -65,6 +65,13 @@ def _request_kind(method: str, url: str) -> str:
 # says (guards against a wrong clock or an odd `exp`).
 _MIN_EARLY_REFRESH_SPACING = 600
 
+# How many HTTP 5xx replies to /refresh in a row count as a passing cloud
+# fault before the session counts as lost. Every good request refills it, so
+# it is zero until this client has seen the session work: after a restart
+# with a dead session Home Assistant asks for sign-in at once instead of
+# retrying setup (and spending requests) for as long as the fault lasts.
+_REFRESH_SERVER_ERROR_BUDGET = 8
+
 
 def _jwt_expiry(token: str | None) -> float | None:
     """The `exp` (Unix time) of a JWT, read without verifying it; else None."""
@@ -159,6 +166,7 @@ class ThermowattClient:
         # lands inside the window.
         self.refresh_margin: float = 120
         self._last_early_refresh: float = 0.0
+        self._refresh_fault_budget = 0  # see _REFRESH_SERVER_ERROR_BUDGET
         # (time, kind) of every request attempted in the last 24 h. Counted
         # before sending, so attempts that failed in transit are included.
         # In memory only: it restarts with Home Assistant (see counting_since).
@@ -255,10 +263,11 @@ class ThermowattClient:
             return False
         if resp.status_code == 200:
             return self._store_tokens(resp, on_error=None)
-        if resp.status_code >= 500:
+        if resp.status_code >= 500 and self._refresh_fault_budget > 0:
             # The cloud is failing, not rejecting the session: a transient
             # error like a network failure, so the caller backs off and
             # retries instead of asking the user to sign in again.
+            self._refresh_fault_budget -= 1
             raise ThermowattApiError(f"Token refresh failed: HTTP {resp.status_code}")
         _LOGGER.debug("Token refresh failed: HTTP %s", resp.status_code)
         return False
@@ -281,10 +290,9 @@ class ThermowattClient:
     def _refresh_early_locked(self) -> None:
         """Refresh before expiry if the token says it's due. Caller holds the lock.
 
-        A refused refresh is not fatal: the request goes ahead with the current
+        A failed refresh is not fatal: the request goes ahead with the current
         token and the 401 path handles it. A rate limit propagates, so nothing
-        more is sent while the quota is exhausted; so does a network or server
-        error, which fails this request and is retried after the backoff.
+        more is sent while the quota is exhausted.
         """
         expiry = _jwt_expiry(self._access_token)
         if expiry is None:
@@ -295,7 +303,15 @@ class ThermowattClient:
         if now - self._last_early_refresh < _MIN_EARLY_REFRESH_SPACING:
             return
         self._last_early_refresh = now
-        if self._refresh_locked():
+        try:
+            refreshed = self._refresh_locked()
+        except ThermowattRateLimitError:
+            raise
+        except ThermowattApiError as err:
+            # Network or server trouble; the current token is still valid.
+            _LOGGER.debug("Early token refresh failed (%s); continuing with the current token", err)
+            return
+        if refreshed:
             _LOGGER.debug("Refreshed the access token %.0f s before it expired", expiry - now)
         else:
             _LOGGER.debug("Early token refresh failed; continuing with the current token")
@@ -330,6 +346,7 @@ class ThermowattClient:
             if _is_quota_error(error):
                 raise ThermowattRateLimitError(f"{method} {endpoint} refused: {error}", daily=True)
             raise ThermowattApiError(f"{method} {endpoint} refused: {error}")
+        self._refresh_fault_budget = _REFRESH_SERVER_ERROR_BUDGET
         return resp
 
     @staticmethod
