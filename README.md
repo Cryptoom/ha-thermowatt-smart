@@ -86,10 +86,11 @@ One device per heater on your account, with:
 - `Energy` - estimated kWh, from heating time x element power (set the element's kW under Configure). Only time between successful polls counts, so after an outage it can under-count but never over-count.
 - `Ambient temperature` (diagnostic)
 - `Wi-Fi signal` in dBm (diagnostic, disabled by default; enable it in the entity settings)
-- `API requests (24 h)` (diagnostic) - requests this integration sent to the Thermowatt cloud in the last 24 hours, split into status polls, token renewals, logins, commands and device-list fetches. Counted locally (costs nothing); it starts again when Home Assistant restarts (`counting_since`, `full_day`). Compare it with the app's daily-limit warnings.
+- `API requests (24 h)` (diagnostic) - requests this integration sent to the Thermowatt cloud in the last 24 hours, split into status polls, token renewals, logins, commands and device-list fetches. Counted locally (costs nothing); the log is kept across restarts (`counting_since`, `full_day`). Compare it with the app's daily-limit warnings.
 - `Time remaining` in minutes (diagnostic) - appears to be the heater's estimate of time left to reach the target while heating; 0 when idle
 
 **Binary sensors**
+- `Online` (diagnostic, connectivity) - the heater is connected to the Thermowatt cloud; off when the cloud reports it can't find the heater (Wi-Fi down)
 - `Heating` - the element is on right now; raw device flags in the `status_flags` attribute
 - `Fault` (diagnostic) - on when the heater reports an error code; codes in the attributes
 - `Anti-legionella cycle` (diagnostic) - on while the heater runs its sanitation cycle (inferred from another project's observations)
@@ -107,14 +108,34 @@ Thermowatt's cloud has an undocumented **daily request quota** per account, shar
 - Polls `/status` once per heater every **300 s (5 min)** by default: about 290 requests a day plus token refreshes, leaving room for the app. Configurable under Configure, **240-3600 s**; a value saved by an older version below 240 s is raised to 240 s, and the Configure form starts at 240 s. Recommended: 300 s or more. If the form shows old text such as "30-3600", refresh the browser page.
 - Recognises quota exhaustion however the API reports it: HTTP 429, or the more common HTTP 200 reply `{"success": false, "error": "Daily request limit exceeded"}`. Any other `success: false` reply counts as a failure too, never as a reading or a successful command.
 - After the daily quota runs out, checks **once an hour** until it resets (the reset time is unknown), logs a warning and shows a notice under **Settings → Repairs**, which clears itself when readings resume. Other errors back off by doubling up to 15 min, honouring `Retry-After`. Polling returns to normal after the next good reading.
-- Doesn't poll after a command: the cloud still reports the old state for a while, so a poll would cost a request and show stale values. The change is shown straight away instead.
+- Doesn't poll right after a command: the cloud still reports the old state for a while, so a poll would show stale values. The change is shown straight away and confirmed by one status read about 20 seconds later (see below).
 - Refuses commands while the account is rate limited (nothing is queued or retried later), so they don't spend more of the quota.
-- Refuses commands once it has sent **420 requests per heater in the last 24 hours** (the `API requests (24 h)` sensor), so the rest of the quota stays for status polls. With several heaters on one account the guard rarely comes before the cloud's own limit. The count starts again when Home Assistant restarts and doesn't include what the app spends, so this is a guard against runaway automations, not a guarantee.
+- Guards the quota in three steps (see below), counted from the `API requests (24 h)` sensor. The request log is kept across Home Assistant restarts, so a restart does not reset the count. It still doesn't include what the app spends, so this is a guard against runaway automations, not a guarantee.
 - If Home Assistant restarts while the account is rate limited, the integration still starts (using the heater list from the last successful start), shows the entities as unavailable and waits for the backoff. It doesn't ask for your password again.
 - Never retries a password login on its own. If the session can't be refreshed, polling stops and Home Assistant asks you to re-authenticate. A server error (HTTP 5xx) while refreshing counts as a passing fault instead: polling backs off and tries again, for up to 8 failed refreshes in a row (roughly an hour), and only then asks you to re-authenticate. Until the first successful status poll after a restart there is no such patience, so a dead session can't keep setup retrying.
 - Saves the session tokens, so restarting Home Assistant doesn't send a new login.
 - Renews the session token shortly **before** it expires (it lasts about 30 minutes), instead of waiting for a request to be rejected. At 300 s polling that's about 340 requests a day instead of about 385. If the token's expiry can't be read, it falls back to renewing after a rejection.
 - Does not store your password. If the session can't be refreshed (for example after a long outage), Home Assistant shows a **Re-authenticate** prompt and you enter it again.
+
+### Request quota steps
+
+The count is every request this integration sent in the last 24 hours (status polls, token renewals, logins, commands). Three limits act on it. All three are set under **Configure** (defaults 370, 390, 400; the warning must be below the soft lock, the soft lock must not be above the hard lock). With several heaters on one account the three numbers are multiplied by the number of heaters, because every heater adds its own status polls.
+
+| Level | From (default) | What happens |
+|---|---|---|
+| warn | 370 | A notice under **Settings → Repairs** and `quota_level: warn` on the `API requests (24 h)` sensor. Nothing is refused. |
+| soft lock | 390 | Only the commands `auto` and `off` are still sent. Eco, manual, holiday and temperature changes are refused with a clear error. |
+| hard lock | 400 | All commands are refused and status polls pause (the last readings stay visible) until the oldest requests age out of the 24 hour window, then polling resumes by itself. |
+
+The sensor also shows `warn_at`, `soft_lock_at` and `hard_lock_at`. If the defaults don't fit your setup (for example a shorter poll interval), raise them under **Configure**, but keep them below the vendor's limit of roughly 470 requests a day.
+
+### Mode changes are confirmed later
+
+The heater reports a command with a delay: a few seconds after switching mode, `/status` can still show the previous mode. After a mode or temperature change the new state is shown straight away and held for about **20 seconds**, when the integration reads the status once more (one extra request). Only that reading, and every one after it, is believed. A reading that arrives earlier and still shows the old mode does not flip the display back.
+
+### Heater offline
+
+If the heater loses its Wi-Fi, the cloud answers `/status` with "Water heater not found, check the Wi-Fi connection". The integration treats that as the heater being offline, not as a cloud error: the **Online** binary sensor (diagnostic, connectivity) turns off, the other entities keep their last reading, and polling continues at the normal interval (no backoff). The sensor turns on again with the next reading.
 
 If your account was locked, wait until you can sign in to the app again before re-authenticating. If you see the app's daily-limit warning, raise the poll interval and keep the app closed when you're not using it: it refreshes about every 20 s while open.
 
