@@ -78,6 +78,10 @@ from .schedule import (
 
 _LOGGER = logging.getLogger(__name__)
 RATE_LIMIT_ISSUE = "rate_limited"
+_RATE_LIMITED_WRITE = (
+    "Thermowatt is rate limiting this account; the schedule can't be changed "
+    "until a status poll succeeds again. Try later or use the app."
+)
 QUOTA_ISSUE = "quota"
 STORAGE_VERSION = 1
 PLATFORMS = [Platform.WATER_HEATER, Platform.SENSOR, Platform.BINARY_SENSOR]
@@ -218,6 +222,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         # edits it and writes it back, and two of them interleaving would drop one edit.
         self._schedule_locks: dict[str, asyncio.Lock] = {}
         self._schedule_timer: object = None  # the next automatic read
+        # Set when shutdown starts: no timer may be set after that, or it outlives the entry.
+        self._closing = False
         # Save the request log (debounced) after every request, so a restart
         # doesn't forget what was already spent today.
         client.on_request = self._request_logged
@@ -297,6 +303,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     async def async_shutdown(self) -> None:
         """Stop timers and write the request log out before unloading."""
+        self._closing = True
         for pending in self._pending.values():
             if callable(pending.cancel_confirm):
                 pending.cancel_confirm()
@@ -434,6 +441,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     # ------------------------------------------------------------------ weekly schedule
 
+    def _call_later(self, delay: float, action):
+        """`async_call_later`, except that nothing is scheduled once shutdown has started."""
+        if self._closing:
+            return None
+        return async_call_later(self.hass, delay, action)
+
     def _guarded(self, command: str, func, *args):
         """From a worker thread: (refusal, None) if the quota forbids `command`, else (None, func(*args)).
 
@@ -512,6 +525,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         state.plan, state.read_at, state.stale, state.error = plan, now, False, None
         state.parse_failures = 0
         state.next_try = now + SCHEDULE_REFRESH_INTERVAL
+        self._check_pending_hold(state, plan, now)
         if expected is not None:
             state.mismatch = plan.days != expected.days
             if state.mismatch:
@@ -521,6 +535,25 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 )
         self.async_update_listeners()
         return state
+
+    @staticmethod
+    def _check_pending_hold(state: ScheduleState, plan: Plan, now: float) -> None:
+        """After a half write the flag is only cleared by a plan that shows the hold that went out.
+
+        A re-read that returns the old plan (the cloud did not apply the hold,
+        or the app changed it back) keeps the plan flagged, with a hint.
+        """
+        if state.pending_hold is None:
+            return
+        if plan.base_temperature == state.pending_hold:
+            state.pending_hold = None
+            return
+        state.stale = True
+        state.error = (
+            f"Hold temperature set to {state.pending_hold} °C, plan still at "
+            f"{plan.base_temperature} °C, run the change again"
+        )
+        state.next_try = now + SCHEDULE_RETRY_INTERVAL
 
     def _local_now(self):
         """Now in Home Assistant's time zone (overridden in tests)."""
@@ -547,10 +580,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         """
         state = self.schedules[serial]
         if self.rate_limited:
-            raise HomeAssistantError(
-                "Thermowatt is rate limiting this account; the schedule can't be changed "
-                "until a status poll succeeds again. Try later or use the app."
-            )
+            raise HomeAssistantError(_RATE_LIMITED_WRITE)
         async with self._schedule_lock(serial):
             return await self._write_plan_locked(serial, change, tcomfort, time_prg)
 
@@ -562,6 +592,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         time_prg: str | None,
     ) -> bool:
         state = self.schedules[serial]
+        if self.rate_limited:  # it may have started while this call waited for the lock
+            raise HomeAssistantError(_RATE_LIMITED_WRITE)
         needed = 3 if tcomfort is not None else 2
         if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
             raise HomeAssistantError(refusal)
@@ -579,6 +611,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 raise HomeAssistantError(f"{err}. Nothing was written.") from err
             state.plan, state.read_at, state.stale, state.error = fresh, time.time(), False, None
             state.parse_failures = 0
+            self._check_pending_hold(state, fresh, time.time())
+            if fresh.has_frost_hours:
+                # Its base temperature would be read off the wrong hours and written back.
+                raise ServiceValidationError(
+                    f"The plan holds frost hours below {fresh.floor} °C; change it in the Thermowatt app first"
+                )
             try:
                 new_plan = change(fresh)
             except SchedulePlanError as err:
@@ -613,7 +651,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                         f"The hold temperature was changed to {tcomfort} °C but writing the plan "
                         f"failed ({err}). Run the change again."
                     )
-                    self._schedule_half_written(serial, state, message)
+                    self._schedule_half_written(serial, state, message, tcomfort)
                     raise HomeAssistantError(message) from err
                 if isinstance(err, SchedulePlanError):
                     raise HomeAssistantError(f"{err}. Nothing was written.") from err
@@ -622,31 +660,32 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             raise HomeAssistantError(f"Thermowatt schedule request failed: {err}") from err
         finally:
             self.async_update_quota_state()
-        written = Plan(new_plan.days, payload["Time_prg"])
+        written = Plan(new_plan.days, payload["Time_prg"], new_plan.floor)
         # Shown as written; the confirm read some seconds later is the truth.
         state.plan, state.read_at, state.stale, state.error, state.mismatch = written, time.time(), False, None, False
+        state.pending_hold = None
         self.async_update_listeners()
         previous = self._schedule_confirms.pop(serial, None)
         if callable(previous):
             previous()
-        self._schedule_confirms[serial] = async_call_later(
-            self.hass, CONFIRM_POLL_DELAY, functools.partial(self._async_confirm_schedule, serial, written)
+        self._schedule_confirms[serial] = self._call_later(
+            CONFIRM_POLL_DELAY, functools.partial(self._async_confirm_schedule, serial, written)
         )
         return True
 
-    def _schedule_half_written(self, serial: str, state: ScheduleState, message: str) -> None:
+    def _schedule_half_written(self, serial: str, state: ScheduleState, message: str, hold: int | None) -> None:
         """Tcomfort went out but the plan did not: the plan shown is no longer what the heater has.
 
         The old plan stays visible but flagged stale, and the plan is read again
         in a few minutes instead of at the next regular read.
         """
-        state.stale, state.error = True, message
+        state.stale, state.error, state.pending_hold = True, message, hold
         state.next_try = time.time() + SCHEDULE_PARTIAL_RECHECK_DELAY
         previous = self._schedule_confirms.pop(serial, None)
         if callable(previous):
             previous()
-        self._schedule_confirms[serial] = async_call_later(
-            self.hass, SCHEDULE_PARTIAL_RECHECK_DELAY, functools.partial(self._async_confirm_schedule, serial, None)
+        self._schedule_confirms[serial] = self._call_later(
+            SCHEDULE_PARTIAL_RECHECK_DELAY, functools.partial(self._async_confirm_schedule, serial, None)
         )
         self.async_update_listeners()
 
@@ -662,22 +701,27 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     async def _async_schedule_tick(self, _now: object = None) -> None:
         self._schedule_timer = None
+        if self._closing:
+            return
         for serial in self.devices:
             if serial not in self.offline:
                 await self.async_read_schedule(serial)
-        retry = any(state.plan is None or state.stale for state in self.schedules.values())
-        # A plan the heater keeps returning in an invalid form is asked for less
-        # and less often (30 min, 1 h, 2 h ... up to the normal 6 h), not every 30 minutes forever.
-        failures = max((state.parse_failures for state in self.schedules.values()), default=0)
-        delay = (
-            retry_delay(failures, SCHEDULE_RETRY_INTERVAL, SCHEDULE_REFRESH_INTERVAL)
-            if retry
-            else SCHEDULE_REFRESH_INTERVAL
-        )
-        self._schedule_timer = async_call_later(self.hass, delay, self._async_schedule_tick)
+        # Each heater that could not be read has its own delay: a plan returned
+        # in an invalid form is asked for less and less often (30 min, 1 h, 2 h
+        # ... up to the normal 6 h), a plain network error again after 30 min.
+        # The shortest one decides when the next round starts.
+        delays = [
+            retry_delay(state.parse_failures, SCHEDULE_RETRY_INTERVAL, SCHEDULE_REFRESH_INTERVAL)
+            for state in self.schedules.values()
+            if state.plan is None or state.stale
+        ]
+        delay = min(delays) if delays else SCHEDULE_REFRESH_INTERVAL
+        self._schedule_timer = self._call_later(delay, self._async_schedule_tick)
 
     async def _async_confirm_schedule(self, serial: str, expected: Plan | None, _now: object = None) -> None:
         self._schedule_confirms.pop(serial, None)
+        if self._closing:
+            return
         await self.async_read_schedule(serial, expected=expected)
 
     # ------------------------------------------------------------------ delayed confirmation
@@ -696,9 +740,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             previous.cancel_confirm()
         pending = _PendingCommand(expected=dict(changes))
         self._fast_until = time.time() + ADAPTIVE_AFTER_COMMAND_WINDOW
-        pending.cancel_confirm = async_call_later(
-            self.hass, CONFIRM_POLL_DELAY, functools.partial(self._async_confirm, serial)
-        )
+        pending.cancel_confirm = self._call_later(CONFIRM_POLL_DELAY, functools.partial(self._async_confirm, serial))
         self._pending[serial] = pending
 
     async def _async_confirm(self, serial: str, _now: object = None) -> None:

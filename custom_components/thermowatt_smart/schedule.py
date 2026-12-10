@@ -3,9 +3,11 @@
 Pure logic with no Home Assistant imports, so it can be tested on its own.
 
 Wire format (measured against the app, GET and POST /auto/raw-temperatures):
-Time_prg plus DayPrg_0 (Monday) to DayPrg_6 (Sunday). A day is 48 digits: 24
-hours, hour 0 first, two digits per hour, each pair being that hour's target
-temperature in degrees Celsius ("30" or "60"). The resolution is one hour.
+Time_prg plus DayPrg_0 to DayPrg_6. That DayPrg_0 is Monday and DayPrg_6 Sunday
+is an assumption (the order the cloud uses for Time_prg), not yet verified in
+the app, like the README says. A day is 48 digits: 24 hours, hour 0 first, two
+digits per hour, each pair being that hour's target temperature in degrees
+Celsius ("30" or "60"). The resolution is one hour.
 """
 from __future__ import annotations
 
@@ -76,11 +78,20 @@ class Plan:
 
     days: tuple[tuple[int, ...], ...]
     time_prg: str = "0"
+    # Hours below this are frost hours: shown, but never the base temperature,
+    # and a plan that holds one is not edited from here (see `has_frost_hours`).
+    floor: int = 0
+
+    @property
+    def has_frost_hours(self) -> bool:
+        """True if any hour is below the heater's minimum temperature (a plan made in the app)."""
+        return any(value < self.floor for day in self.days for value in day)
 
     @property
     def base_temperature(self) -> int:
-        """The lowest value in the plan: what the heater holds outside its heating windows."""
-        return min(min(day) for day in self.days)
+        """The lowest value in the plan outside frost hours: what the heater holds outside its heating windows."""
+        regular = [value for day in self.days for value in day if value >= self.floor]
+        return min(regular) if regular else min(min(day) for day in self.days)
 
     @property
     def comfort_temperature(self) -> int | None:
@@ -106,6 +117,7 @@ def parse_plan(raw: Any, t_min: int = MIN_TEMP, t_max: int = MAX_TEMP) -> Plan:
     """
     if not isinstance(raw, dict) or not raw:
         raise SchedulePlanError("The heater returned no schedule")
+    floor = t_min
     t_min = min(t_min, PLAN_MIN)
     days: list[tuple[int, ...]] = []
     for key in DAY_KEYS:
@@ -123,7 +135,7 @@ def parse_plan(raw: Any, t_min: int = MIN_TEMP, t_max: int = MAX_TEMP) -> Plan:
         time_prg = str(time_prg)
     if not isinstance(time_prg, str) or not _TIME_PRG_PATTERN.fullmatch(time_prg):
         time_prg = "0"
-    return Plan(tuple(days), time_prg)
+    return Plan(tuple(days), time_prg, floor)
 
 
 def time_prg_for(local: dt.datetime) -> str:
@@ -146,6 +158,7 @@ class ScheduleState:
     next_try: float = 0.0  # earliest epoch time of the next automatic read
     mismatch: bool = False  # the confirm read after a write did not show what was written
     parse_failures: int = 0  # reads in a row that returned a plan that is not valid (reset by a good one)
+    pending_hold: int | None = None  # a hold temperature that went out while its plan write failed
 
 
 def retry_delay(failures: int, base: int, cap: int) -> int:
@@ -293,7 +306,13 @@ def describe_plan(plan: Plan) -> dict[str, Any]:
         "base_temperature": base,
         "comfort_temperature": comfort,
         "time_prg": plan.time_prg,
+        "editable": not plan.has_frost_hours,
     }
+    if plan.has_frost_hours:
+        described["edit_note"] = (
+            f"The plan holds frost hours below {plan.floor} °C; change it in the Thermowatt app, "
+            "set_schedule will not write it"
+        )
     for index, name in enumerate(DAY_NAMES):
         described[name] = format_windows(hours_to_windows(plan.days[index], base), comfort)
     described["hourly"] = {name: list(plan.days[index]) for index, name in enumerate(DAY_NAMES)}
@@ -314,8 +333,8 @@ def _lift_levels_under_the_hold(
     window_temperature: int | None,
     t_min: int,
     t_max: int,
-) -> None:
-    """Keep the heating windows above a raised hold temperature, or refuse.
+) -> bool:
+    """Keep the heating windows above a raised hold temperature, or refuse; True if hours were moved up.
 
     A new hold at or above a level that windows on the days left as they are
     still use would turn the plan upside down (the "hold" would be the hottest
@@ -331,7 +350,7 @@ def _lift_levels_under_the_hold(
         if old_base < value <= new_base
     }
     if not low_levels:
-        return
+        return False
     if window_temperature is None or window_temperature <= new_base:
         raise SchedulePlanError(
             f"tcomfort ({new_base} °C) must stay below the plan's heating level "
@@ -341,6 +360,7 @@ def _lift_levels_under_the_hold(
     for index, row in enumerate(rows):
         if index not in days:
             row[:] = [window_temperature if value in low_levels else value for value in row]
+    return True
 
 
 def apply_changes(
@@ -362,10 +382,16 @@ def apply_changes(
     old_base = plan.base_temperature
     new_base = old_base if tcomfort is None else check_temperature(tcomfort, "tcomfort", t_min, t_max)
     rows = [list(day) for day in plan.days]
+    lifted = False
     if new_base != old_base:
         # Before the hold hours move, so the levels compared are the plan's own.
-        _lift_levels_under_the_hold(rows, days, old_base, new_base, window_temperature, t_min, t_max)
+        lifted = _lift_levels_under_the_hold(rows, days, old_base, new_base, window_temperature, t_min, t_max)
         rows = [[new_base if value == old_base else value for value in row] for row in rows]
+    if window_temperature is not None and not days and not lifted:
+        raise SchedulePlanError(
+            "window_temperature changes nothing here: give weekdays, or a tcomfort that reaches "
+            "the plan's heating level"
+        )
     if days:
         temperature = window_temperature if window_temperature is not None else plan.comfort_temperature
         if temperature is None:
@@ -381,7 +407,7 @@ def apply_changes(
             if not 0 <= index < 7:
                 raise SchedulePlanError(f"{index} is not a weekday")
             rows[index] = list(windows_to_hours(windows, new_base, temperature))
-    return Plan(tuple(tuple(row) for row in rows), plan.time_prg)
+    return Plan(tuple(tuple(row) for row in rows), plan.time_prg, plan.floor)
 
 
 def in_comfort_window(plan: Plan, local_now: dt.datetime) -> bool:
@@ -401,8 +427,9 @@ def adaptive_seconds(
 
     `inside` while any heater is in a comfort window, `outside` otherwise.
     Without a valid plan for every heater nothing is known about the hour,
-    so the configured `fallback` applies.
+    so the configured `fallback` applies. So it does for a plan with frost
+    hours: it is not one this integration can read the windows of reliably.
     """
-    if not plans or any(plan is None for plan in plans):
+    if not plans or any(plan is None or plan.has_frost_hours for plan in plans):
         return fallback
     return inside if any(in_comfort_window(plan, local_now) for plan in plans) else outside

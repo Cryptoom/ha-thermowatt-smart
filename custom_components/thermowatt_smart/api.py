@@ -502,7 +502,9 @@ class ThermowattClient:
         )
 
     def get_schedule(self, serial: str) -> dict[str, Any]:
-        """The raw weekly plan: Time_prg and DayPrg_0 (Monday) to DayPrg_6 (see schedule.py).
+        """The raw weekly plan: Time_prg and DayPrg_0 to DayPrg_6.
+
+        That DayPrg_0 is Monday is an unverified assumption (see schedule.py).
 
         Whether it is a usable plan is for `schedule.parse_plan` to say; after
         an offline phase the cloud has answered with empty days.

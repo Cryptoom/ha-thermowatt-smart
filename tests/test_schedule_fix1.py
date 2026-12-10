@@ -262,7 +262,8 @@ def test_the_retry_delay_doubles_up_to_the_cap(schedule):
 def test_a_plan_with_a_frost_hour_is_accepted_not_looped_on(schedule):
     plan = schedule.parse_plan(plan_with(DayPrg_2=day({3: 16})))  # the status range says 20 to 70
 
-    assert plan.days[2][3] == 16 and plan.base_temperature == 16
+    # Read and shown, but the frost hour is not the hold temperature (round 2): the plan is not editable.
+    assert plan.days[2][3] == 16 and plan.base_temperature == 30 and plan.has_frost_hours is True
     assert schedule.parse_plan(plan_with(DayPrg_2=day({3: 16})), 20, 70).days[2][3] == 16
     with pytest.raises(schedule.SchedulePlanError, match="outside 16-70"):
         schedule.parse_plan(plan_with(DayPrg_2=day({3: 15})), 20, 70)
