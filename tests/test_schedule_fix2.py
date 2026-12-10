@@ -349,3 +349,59 @@ def test_a_confirm_read_that_fires_after_shutdown_sends_nothing(integration, ha)
     run(coordinator._async_confirm_schedule(SERIAL, None))
 
     assert cloud.paths == [] and ha.timers == []
+
+
+# ------------------------------------------------------------------ 4. delta review: hold hint and frost edge cases
+
+
+def hold_cloud():
+    return Cloud({
+        ("GET", "/auto/raw-temperatures"): [ok(REAL_PLAN)],
+        ("POST", "/tcomfort"): [ok(), ok()],
+        ("POST", "/auto/raw-temperatures"): [Reply(500), ok()],
+    })
+
+
+def test_a_half_written_hold_can_be_set_back_to_the_plans_base(integration, ha):
+    entity, cloud = heater(integration, hold_cloud())
+    state = entity.coordinator.schedules[SERIAL]
+    with pytest.raises(Exception):
+        run(entity.async_set_schedule(tcomfort=45))
+    assert state.pending_hold == 45
+
+    run(entity.async_set_schedule(tcomfort=30))  # the plan still says 30, but the heater holds 45
+
+    assert cloud.paths.count("POST /tcomfort") == 2
+    assert state.pending_hold is None and state.stale is False and state.error is None
+
+
+def test_a_plan_only_write_after_a_half_written_hold_keeps_the_hint(integration, ha):
+    entity, cloud = heater(integration, hold_cloud())
+    state = entity.coordinator.schedules[SERIAL]
+    with pytest.raises(Exception):
+        run(entity.async_set_schedule(tcomfort=45))
+
+    run(entity.async_set_schedule(monday="07:00-09:00"))  # writes the plan at base 30, the heater still holds 45
+
+    assert cloud.paths.count("POST /tcomfort") == 1
+    assert state.pending_hold == 45 and state.stale is True
+    assert "Hold temperature set to 45 °C, plan still at 30 °C" in state.error
+
+
+def test_a_frost_hour_on_the_changed_day_itself_is_refused_after_the_read(integration, ha):
+    frost_monday = plan_with(DayPrg_0=day({3: 16}))
+    entity, cloud = heater(integration, write_cloud(frost_monday))
+
+    with pytest.raises(Exception) as raised:
+        run(entity.async_set_schedule(monday="07:00-09:00"))
+
+    assert validation_error(raised)
+    assert cloud.paths == ["GET /auto/raw-temperatures"]
+
+
+def test_hours_exactly_at_the_heaters_minimum_are_the_base_not_frost(schedule):
+    at_minimum = plan_with(**{f"DayPrg_{i}": "20" * 6 + "60" * 4 + "20" * 8 + "60" * 6 for i in range(7)})
+    plan = schedule.parse_plan(at_minimum, 20, 70)
+
+    assert plan.has_frost_hours is False
+    assert plan.base_temperature == 20 and plan.comfort_temperature == 60

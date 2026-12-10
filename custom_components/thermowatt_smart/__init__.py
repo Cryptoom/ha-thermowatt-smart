@@ -621,7 +621,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 new_plan = change(fresh)
             except SchedulePlanError as err:
                 raise ServiceValidationError(str(err)) from err
-            hold_changes = tcomfort is not None and tcomfort != fresh.base_temperature
+            # After a half write the heater holds pending_hold, not the plan's base:
+            # setting the base again must still send the hold.
+            hold_changes = tcomfort is not None and (
+                tcomfort != fresh.base_temperature
+                or state.pending_hold not in (None, tcomfort)
+            )
             if new_plan.days == fresh.days and not hold_changes:
                 return False
             if time_prg is None:
@@ -663,7 +668,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         written = Plan(new_plan.days, payload["Time_prg"], new_plan.floor)
         # Shown as written; the confirm read some seconds later is the truth.
         state.plan, state.read_at, state.stale, state.error, state.mismatch = written, time.time(), False, None, False
-        state.pending_hold = None
+        if hold_changes:
+            state.pending_hold = None
+        # A plan-only write leaves a half written hold in place: keep the hint.
+        self._check_pending_hold(state, written, time.time())
         self.async_update_listeners()
         previous = self._schedule_confirms.pop(serial, None)
         if callable(previous):
