@@ -18,6 +18,7 @@ from .api import ThermowattApiError
 from .const import (
     CMD_FAMILIES,
     CMD_ON_BIT,
+    COMMAND_QUOTA_GUARD,
     CONF_MAX_SETPOINT,
     DOMAIN,
     MAX_TEMP,
@@ -177,6 +178,14 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             raise HomeAssistantError(
                 "Thermowatt is rate limiting this account; commands are paused "
                 "until a status poll succeeds again. Try later or use the app."
+            )
+        sent = self.coordinator.client.request_counts()["total"]
+        if sent >= COMMAND_QUOTA_GUARD:
+            # Close to the daily quota: keep what is left for status polls.
+            raise HomeAssistantError(
+                f"{sent} requests went to Thermowatt in the last 24 hours, close to "
+                "the daily limit; commands are paused so status updates keep "
+                "working. Try later or use the app."
             )
         try:
             await self.hass.async_add_executor_job(func, *args)

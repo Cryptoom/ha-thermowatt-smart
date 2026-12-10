@@ -27,6 +27,11 @@ MAX_POLL_INTERVAL = 3600
 # (reset time unknown; one probe an hour costs at most 24 requests a day).
 MAX_BACKOFF_INTERVAL = 900
 QUOTA_BACKOFF_INTERVAL = 3600
+# Commands are refused once this many requests were sent in the last 24 h,
+# so what is left of the ~469 a day stays for status polls. The count is the
+# "API requests (24 h)" sensor's: in memory, so it restarts with Home
+# Assistant, and it doesn't see what the app spends.
+COMMAND_QUOTA_GUARD = 420
 
 # Keys under which tokens are persisted in the config entry, so a restart
 # refreshes the session instead of sending a new password login.

@@ -109,6 +109,7 @@ Thermowatt's cloud has an undocumented **daily request quota** per account, shar
 - After the daily quota runs out, checks **once an hour** until it resets (the reset time is unknown), logs a warning and shows a notice under **Settings → Repairs**, which clears itself when readings resume. Other errors back off by doubling up to 15 min, honouring `Retry-After`. Polling returns to normal after the next good reading.
 - Doesn't poll after a command: the cloud still reports the old state for a while, so a poll would cost a request and show stale values. The change is shown straight away instead.
 - Refuses commands while the account is rate limited (nothing is queued or retried later), so they don't spend more of the quota.
+- Refuses commands once it has sent **420 requests in the last 24 hours** (the `API requests (24 h)` sensor), so the rest of the quota stays for status polls. The count starts again when Home Assistant restarts and doesn't include what the app spends, so this is a guard against runaway automations, not a guarantee.
 - If Home Assistant restarts while the account is rate limited, the integration still starts (using the heater list from the last successful start), shows the entities as unavailable and waits for the backoff. It doesn't ask for your password again.
 - Never retries a password login on its own. If the session can't be refreshed, polling stops and Home Assistant asks you to re-authenticate.
 - Saves the session tokens, so restarting Home Assistant doesn't send a new login.
