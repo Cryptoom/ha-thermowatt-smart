@@ -18,7 +18,6 @@ from .api import ThermowattApiError
 from .const import (
     CMD_FAMILIES,
     CMD_ON_BIT,
-    COMMAND_QUOTA_GUARD,
     CONF_MAX_SETPOINT,
     DOMAIN,
     MAX_TEMP,
@@ -172,30 +171,27 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             self._manual_setpoint = setpoint
         super()._handle_coordinator_update()
 
-    async def _async_send(self, func, *args) -> None:
+    async def _async_send(self, command: str, func, *args) -> None:
+        """Send one command ("temperature" or the mode name) unless the quota forbids it."""
         if self.coordinator.rate_limited:
             # Don't spend more of an exhausted quota; nothing is queued.
             raise HomeAssistantError(
                 "Thermowatt is rate limiting this account; commands are paused "
                 "until a status poll succeeds again. Try later or use the app."
             )
-        sent = self.coordinator.client.request_counts()["total"]
-        # Per heater: every heater adds its own status polls, and whether the
-        # quota grows with them is unknown, so the guard must not be what
-        # blocks an account with several heaters.
-        if sent >= COMMAND_QUOTA_GUARD * max(1, len(self.coordinator.devices)):
-            # Close to the daily quota: keep what is left for status polls.
-            raise HomeAssistantError(
-                f"{sent} requests went to Thermowatt in the last 24 hours, close to "
-                "the daily limit; commands are paused so status updates keep "
-                "working. Try later or use the app."
-            )
+        # Warn level sends everything; at the soft lock only auto and off go
+        # out, at the hard lock nothing (see quota.py).
+        if (refusal := self.coordinator.command_refusal(command)) is not None:
+            raise HomeAssistantError(refusal)
         try:
             await self.hass.async_add_executor_job(func, *args)
         except ThermowattApiError as err:
             raise HomeAssistantError(f"Thermowatt command failed: {err}") from err
+        finally:
+            # The command spent a request, maybe the one that crosses a limit.
+            self.coordinator.async_update_quota_state()
         # No status poll here: right after a command the cloud still reports
-        # the old state, so a poll would cost a request and show stale values.
+        # the old state. The coordinator confirms it with one poll later.
 
     @callback
     def _async_show_commanded(self, changes: dict[str, str]) -> None:
@@ -203,12 +199,16 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
 
         Patches this heater's last /status in place (values as strings, like
         the API). The next poll replaces it with what the heater reports, so
-        a command the heater didn't apply is corrected then.
+        a command the heater didn't apply is corrected then (at the latest
+        by the confirm poll the coordinator schedules).
         """
         status = self.status
         if not status:
             return
         status.update(changes)
+        # The heater reports commands late: hold this display until one
+        # confirm poll, so an early stale reading doesn't flip it back.
+        self.coordinator.async_expect_command(self._serial, changes)
         self.async_write_ha_state()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -224,7 +224,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
                 f"{temp} °C is outside this heater's range "
                 f"({self.min_temp:g}-{self.max_temp:g} °C)"
             )
-        await self._async_send(self.coordinator.client.set_temperature, self._serial, temp)
+        await self._async_send("temperature", self.coordinator.client.set_temperature, self._serial, temp)
         self._manual_setpoint = temp
         self._async_show_commanded(
             {"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(temp), "T_dsrd": str(temp)}
@@ -244,7 +244,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             # the app; the cap applies to whatever is sent from here.
             setpoint = min(setpoint, int(self.max_temp))
         await self._async_send(
-            self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
+            operation_mode, self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
         )
         if operation_mode == "manual":
             self._async_show_commanded(

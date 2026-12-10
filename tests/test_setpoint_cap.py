@@ -42,6 +42,16 @@ class Coordinator:
         self.rate_limited = False
         self.client = client
         self.config_entry = Entry(options)
+        self.expected: list[tuple] = []
+
+    def command_refusal(self, command):
+        return None
+
+    def async_update_quota_state(self):
+        pass
+
+    def async_expect_command(self, serial, changes):
+        self.expected.append((serial, dict(changes)))
 
 
 def heater(water_heater, *, options=None, client=None, **status):
@@ -163,7 +173,10 @@ def options_form(config_flow, saved: dict) -> vol.Schema:
 def test_options_form_saves_no_cap_when_the_field_is_empty(config_flow):
     form = options_form(config_flow, {"max_setpoint": 60})
 
-    assert form({"element_kw": 3.0, "poll_interval": 300}) == {"element_kw": 3.0, "poll_interval": 300}
+    saved = form({"element_kw": 3.0, "poll_interval": 300})
+
+    assert "max_setpoint" not in saved
+    assert saved["element_kw"] == 3.0 and saved["poll_interval"] == 300
 
 
 def test_options_form_accepts_a_cap(config_flow):
@@ -203,3 +216,28 @@ def test_a_cap_below_the_heater_minimum_becomes_that_minimum(water_heater):
 
     assert entity.max_temp == 40
     assert client.sent == [("mode", SERIAL, "manual", 40)]
+
+
+def test_an_accepted_mode_change_is_handed_to_the_coordinator_for_confirmation(water_heater):
+    entity = heater(water_heater)
+
+    asyncio.run(entity.async_set_operation_mode("holiday"))
+
+    assert entity.coordinator.expected == [(SERIAL, {"Cmd": "65"})]
+
+
+def test_an_accepted_temperature_change_is_handed_to_the_coordinator_for_confirmation(water_heater):
+    entity = heater(water_heater)
+
+    asyncio.run(entity.async_set_temperature(temperature=50))
+
+    assert entity.coordinator.expected == [(SERIAL, {"Cmd": "9", "T_SetPoint": "50", "T_dsrd": "50"})]
+
+
+def test_a_refused_command_is_not_expected_to_show_up(water_heater):
+    entity = heater(water_heater, options={"max_setpoint": 60})
+
+    with pytest.raises(Exception):
+        asyncio.run(entity.async_set_temperature(temperature=65))
+
+    assert entity.coordinator.expected == []

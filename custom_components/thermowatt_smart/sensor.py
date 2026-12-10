@@ -121,7 +121,8 @@ class ThermowattApiRequestsSensor(ThermowattEntity, SensorEntity):
 
     The account's daily quota (about 500, shared with the app) is the reason
     this exists: compare it with the app's daily-limit warnings. Counted
-    locally, so it costs no requests; restarts with Home Assistant.
+    locally, so it costs no requests; the log is kept across restarts.
+    `quota_level` is ok, warn, soft or hard (see the options).
     """
 
     _attr_translation_key = "api_requests"
@@ -149,6 +150,12 @@ class ThermowattApiRequestsSensor(ThermowattEntity, SensorEntity):
         since = dt_util.utc_from_timestamp(client.counting_since)
         attrs: dict[str, Any] = {kind: counts[kind] for kind in REQUEST_KINDS}
         attrs["counting_since"] = since.isoformat()
+        coordinator = self.coordinator
+        limits = coordinator.quota_limits
+        attrs["quota_level"] = limits.level(counts["total"])
+        attrs["warn_at"] = limits.warn
+        attrs["soft_lock_at"] = limits.soft
+        attrs["hard_lock_at"] = limits.hard
         # False until Home Assistant has been running for a whole day.
         attrs["full_day"] = dt_util.utcnow() - since >= timedelta(days=1)
         return attrs

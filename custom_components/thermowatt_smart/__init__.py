@@ -1,7 +1,9 @@
 """The Thermowatt Smart integration (Thermowatt-based smart electric water heaters)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
+import functools
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -9,9 +11,17 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import ThermowattApiError, ThermowattAuthError, ThermowattClient, ThermowattRateLimitError
+from .api import (
+    ThermowattApiError,
+    ThermowattAuthError,
+    ThermowattClient,
+    ThermowattDeviceOfflineError,
+    ThermowattRateLimitError,
+)
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_APP_VERSION,
@@ -19,15 +29,22 @@ from .const import (
     CONF_DEVICES,
     CONF_POLL_INTERVAL,
     CONF_REFRESH_TOKEN,
+    CONFIRM_POLL_DELAY,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
     MAX_BACKOFF_INTERVAL,
     MIN_POLL_INTERVAL,
+    MIN_QUOTA_PAUSE,
     QUOTA_BACKOFF_INTERVAL,
+    QUOTA_RESUME_MARGIN,
+    REQUEST_LOG_SAVE_DELAY,
 )
+from .quota import LEVEL_HARD, LEVEL_OK, QuotaThresholds, command_refusal, thresholds_from_options
 
 _LOGGER = logging.getLogger(__name__)
 RATE_LIMIT_ISSUE = "rate_limited"
+QUOTA_ISSUE = "quota"
+STORAGE_VERSION = 1
 PLATFORMS = [Platform.WATER_HEATER, Platform.SENSOR, Platform.BINARY_SENSOR]
 
 
@@ -57,6 +74,33 @@ def stored_tokens(entry: ConfigEntry) -> tuple[str | None, str | None]:
     return entry.data.get(CONF_ACCESS_TOKEN), entry.data.get(CONF_REFRESH_TOKEN)
 
 
+def request_log_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    """Where this entry's 24 h request log is kept between restarts."""
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.requests_{entry.entry_id}")
+
+
+async def async_restore_request_log(store: Store, client: ThermowattClient) -> None:
+    """Load the saved request log into the client, before it sends anything."""
+    client.load_log(await store.async_load())
+
+
+def _same_value(left: object, right: object) -> bool:
+    """The API sends numbers as strings ("55", "55.0"); compare as numbers when possible."""
+    try:
+        return float(left) == float(right)
+    except (TypeError, ValueError):
+        return str(left) == str(right)
+
+
+@dataclass
+class _PendingCommand:
+    """A command the cloud accepted but the heater hasn't reported yet."""
+
+    expected: dict[str, str]
+    cancel_confirm: object = None  # unsubscribes the confirm timer
+    confirming: bool = False  # True once the confirm poll is the next reading
+
+
 class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     """Polls /status for every device on the account, with backoff on errors."""
 
@@ -66,6 +110,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         entry: ConfigEntry,
         client: ThermowattClient,
         devices: list[dict],
+        store: Store | None = None,
     ) -> None:
         configured = entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
         if configured < MIN_POLL_INTERVAL:
@@ -92,6 +137,14 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         # True from a rate-limit/quota rejection until the next good poll.
         # Commands are refused meanwhile, so they don't spend more quota.
         self.rate_limited = False
+        # Heaters whose last /status said they are not connected to the cloud.
+        self.offline: set[str] = set()
+        self._pending: dict[str, _PendingCommand] = {}
+        self._store = store
+        self._quota_level_shown = LEVEL_OK
+        # Save the request log (debounced) after every request, so a restart
+        # doesn't forget what was already spent today.
+        client.on_request = self._request_logged
 
     @property
     def base_interval(self) -> timedelta:
@@ -126,6 +179,142 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     @callback
     def async_clear_issue(self) -> None:
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id)
+        ir.async_delete_issue(self.hass, DOMAIN, self._quota_issue_id)
+        self._quota_level_shown = LEVEL_OK
+
+    # ------------------------------------------------------------------ request log
+
+    def _request_logged(self) -> None:
+        """Called from a worker thread after each request: schedule a save."""
+        self.hass.loop.call_soon_threadsafe(self._async_schedule_save)
+
+    @callback
+    def _async_schedule_save(self) -> None:
+        if self._store is not None:
+            self._store.async_delay_save(self.client.export_log, REQUEST_LOG_SAVE_DELAY)
+
+    async def async_shutdown(self) -> None:
+        """Stop timers and write the request log out before unloading."""
+        for pending in self._pending.values():
+            if callable(pending.cancel_confirm):
+                pending.cancel_confirm()
+        self._pending.clear()
+        await super().async_shutdown()
+        if self._store is not None:
+            await self._store.async_save(self.client.export_log())
+
+    # ------------------------------------------------------------------ request quota
+
+    @property
+    def _quota_issue_id(self) -> str:
+        return f"{QUOTA_ISSUE}_{self.config_entry.entry_id}"
+
+    @property
+    def quota_limits(self) -> QuotaThresholds:
+        """Warn, soft and hard limit for this account (scaled by its heater count)."""
+        return thresholds_from_options(self.config_entry.options).scaled(len(self.devices))
+
+    def quota_sent(self) -> int:
+        """Requests attempted in the last 24 h."""
+        return self.client.request_counts()["total"]
+
+    def quota_level(self) -> str:
+        return self.quota_limits.level(self.quota_sent())
+
+    def command_refusal(self, command: str) -> str | None:
+        """Why this command can't be sent at the current quota level, or None."""
+        sent, limits = self.quota_sent(), self.quota_limits
+        return command_refusal(limits.level(sent), command, sent, limits)
+
+    @callback
+    def async_update_quota_state(self) -> None:
+        """Raise, change or clear the Repairs notice when the quota level changes."""
+        sent, limits = self.quota_sent(), self.quota_limits
+        level = limits.level(sent)
+        if level == self._quota_level_shown:
+            return
+        self._quota_level_shown = level
+        if level == LEVEL_OK:
+            ir.async_delete_issue(self.hass, DOMAIN, self._quota_issue_id)
+            return
+        _LOGGER.warning(
+            "Thermowatt request quota: %s requests in the last 24 h (warn %s, soft lock %s, hard lock %s)",
+            sent, limits.warn, limits.soft, limits.hard,
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self._quota_issue_id,
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.ERROR if level == LEVEL_HARD else ir.IssueSeverity.WARNING,
+            translation_key=f"{QUOTA_ISSUE}_{level}",
+            translation_placeholders={
+                "count": str(sent),
+                "warn": str(limits.warn),
+                "soft": str(limits.soft),
+                "hard": str(limits.hard),
+            },
+        )
+
+    def _hard_lock_pause(self) -> float | None:
+        """Seconds to pause polling at the hard lock, or None if polling may go on."""
+        hard = self.quota_limits.hard
+        if self.quota_sent() < hard:
+            return None
+        wait = self.client.seconds_until_below(hard) + QUOTA_RESUME_MARGIN
+        return min(max(wait, MIN_QUOTA_PAUSE), QUOTA_BACKOFF_INTERVAL)
+
+    # ------------------------------------------------------------------ delayed confirmation
+
+    @callback
+    def async_expect_command(self, serial: str, changes: dict[str, str]) -> None:
+        """A command was accepted and shown optimistically; confirm it later.
+
+        The device reports commands with a delay, so a reading taken right
+        after one can still show the old mode. Until one confirm poll
+        CONFIRM_POLL_DELAY seconds from now, readings that disagree don't
+        overwrite what was commanded; the confirm poll's reading is the truth.
+        """
+        previous = self._pending.pop(serial, None)
+        if previous is not None and callable(previous.cancel_confirm):
+            previous.cancel_confirm()
+        pending = _PendingCommand(expected=dict(changes))
+        pending.cancel_confirm = async_call_later(
+            self.hass, CONFIRM_POLL_DELAY, functools.partial(self._async_confirm, serial)
+        )
+        self._pending[serial] = pending
+
+    async def _async_confirm(self, serial: str, _now: object = None) -> None:
+        pending = self._pending.get(serial)
+        if pending is None:
+            return
+        pending.cancel_confirm = None
+        if self._hard_lock_pause() is not None:
+            # No request to spare; the next regular poll is the truth.
+            self._pending.pop(serial, None)
+            return
+        pending.confirming = True
+        try:
+            await self.async_refresh()
+        finally:
+            self._pending.pop(serial, None)
+
+    def _hold_commanded(self, readings: dict[str, dict], offline: set[str]) -> None:
+        """Keep commanded values on readings that don't show them yet."""
+        for serial, pending in list(self._pending.items()):
+            reading = readings.get(serial)
+            if reading is None or serial in offline:
+                continue
+            if pending.confirming:
+                del self._pending[serial]  # this reading is the truth
+                continue
+            if all(_same_value(reading.get(key), value) for key, value in pending.expected.items()):
+                if callable(pending.cancel_confirm):
+                    pending.cancel_confirm()
+                del self._pending[serial]  # the device caught up
+                continue
+            reading.update(pending.expected)
 
     @callback
     def async_start_rate_limited(self, err: ThermowattRateLimitError) -> None:
@@ -135,15 +324,22 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._async_rate_limit_issue(err)
         self.async_set_update_error(UpdateFailed(f"{err}; first poll in {self.update_interval}"))
 
-    def _read_every_heater(self) -> dict[str, dict]:
+    def _read_every_heater(self) -> tuple[dict[str, dict], set[str]]:
         """One /status per heater: the only request a poll makes.
 
-        The heater list itself (/user-info) is read once, at setup.
+        The heater list itself (/user-info) is read once, at setup. A heater
+        the cloud can't reach keeps its last reading and is reported offline.
         """
         readings: dict[str, dict] = {}
+        offline: set[str] = set()
+        previous = self.data or {}
         for serial in self.devices:
-            readings[serial] = self.client.get_status(serial)
-        return readings
+            try:
+                readings[serial] = self.client.get_status(serial)
+            except ThermowattDeviceOfflineError:
+                readings[serial] = previous.get(serial, {})
+                offline.add(serial)
+        return readings, offline
 
     def _back_off(self, retry_after: float | None, quota: bool = False) -> None:
         if quota:
@@ -161,8 +357,15 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self.update_interval = min(wanted, ceiling)
 
     async def _async_update_data(self) -> dict[str, dict]:
+        pause = self._hard_lock_pause()
+        if pause is not None:
+            # At the hard lock nothing more is sent: wait until the oldest
+            # requests have aged out of the 24 h window, keep what we know.
+            self.update_interval = timedelta(seconds=pause)
+            self.async_update_quota_state()
+            return self.data or {}
         try:
-            data = await self.hass.async_add_executor_job(self._read_every_heater)
+            data, offline = await self.hass.async_add_executor_job(self._read_every_heater)
         except ThermowattAuthError as err:
             # Stops polling and asks the user to re-authenticate. We never
             # retry a password login automatically.
@@ -187,7 +390,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             if all(self.client.tokens):
                 self.persisted_tokens = tuple(self.client.tokens)
             async_save_tokens(self.hass, self.config_entry, self.client)
+            self.async_update_quota_state()
 
+        self.offline = offline
+        self._hold_commanded(data, offline)
         if self.rate_limited:
             self._async_rate_limit_issue(None)
         self.rate_limited = False
@@ -206,6 +412,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         data[CONF_EMAIL], data.get(CONF_PASSWORD), data[CONF_DEVICE_UUID], data[CONF_APP_VERSION],
         access_token=data.get(CONF_ACCESS_TOKEN), refresh_token=data.get(CONF_REFRESH_TOKEN),
     )
+    # What was already sent today counts from the first request on.
+    store = request_log_store(hass, entry)
+    await async_restore_request_log(store, client)
 
     def _connect() -> list[dict]:
         # Reuse the stored session when possible; a restart should not cost a
@@ -269,7 +478,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry.data.get(CONF_DEVICES) != heaters:
             hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_DEVICES: heaters})
 
-    coordinator = ThermowattCoordinator(hass, entry, client, devices)
+    coordinator = ThermowattCoordinator(hass, entry, client, devices, store)
     if rate_limited is None:
         await coordinator.async_config_entry_first_refresh()
     else:
@@ -308,5 +517,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
     coordinator: ThermowattCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
     coordinator.async_clear_issue()
+    await coordinator.async_shutdown()
     await hass.async_add_executor_job(coordinator.client.session.close)
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget the saved request log when the entry is deleted."""
+    await request_log_store(hass, entry).async_remove()

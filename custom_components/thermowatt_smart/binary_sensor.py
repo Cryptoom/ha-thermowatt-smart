@@ -73,6 +73,7 @@ async def async_setup_entry(
     for serial in coordinator.devices:
         sensors.extend(ThermowattFlagSensor(coordinator, serial, desc) for desc in FLAG_SENSORS)
         sensors.append(ThermowattFaultBinarySensor(coordinator, serial))
+        sensors.append(ThermowattOnlineBinarySensor(coordinator, serial))
     async_add_entities(sensors)
 
 
@@ -127,3 +128,23 @@ class ThermowattFaultBinarySensor(ThermowattEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return self._error_codes()
+
+
+class ThermowattOnlineBinarySensor(ThermowattEntity, BinarySensorEntity):
+    """Whether the heater is connected to the Thermowatt cloud.
+
+    Off when /status answers "Water heater not found, check the Wi-Fi
+    connection": the heater lost its Wi-Fi, the cloud itself is fine. The other
+    entities keep the last reading meanwhile.
+    """
+
+    _attr_translation_key = "online"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
+        super().__init__(coordinator, serial, "online")
+
+    @property
+    def is_on(self) -> bool:
+        return self._serial not in self.coordinator.offline

@@ -27,11 +27,33 @@ MAX_POLL_INTERVAL = 3600
 # (reset time unknown; one probe an hour costs at most 24 requests a day).
 MAX_BACKOFF_INTERVAL = 900
 QUOTA_BACKOFF_INTERVAL = 3600
-# Commands are refused once this many requests were sent in the last 24 h,
-# so what is left of the ~469 a day stays for status polls. The count is the
-# "API requests (24 h)" sensor's: in memory, so it restarts with Home
-# Assistant, and it doesn't see what the app spends.
-COMMAND_QUOTA_GUARD = 420
+# Request quota guard. The count is the "API requests (24 h)" sensor's: every
+# request this integration attempted in the last 24 h, kept across restarts. It
+# doesn't see what the app spends. Three steps, configurable in the options
+# flow (warn < soft <= hard):
+#   warn: a Repairs notice and a sensor attribute, nothing is refused;
+#   soft: only the commands "auto" and "off" are still sent;
+#   hard: no command at all, and status polls pause until the count is below
+#         this number again (the oldest requests age out of the 24 h window).
+# With several heaters the three numbers are multiplied by the heater count,
+# because every heater adds its own status polls.
+CONF_QUOTA_WARN: Final = "quota_warn"
+CONF_QUOTA_SOFT: Final = "quota_soft"
+CONF_QUOTA_HARD: Final = "quota_hard"
+DEFAULT_QUOTA_WARN: Final = 370
+DEFAULT_QUOTA_SOFT: Final = 390
+DEFAULT_QUOTA_HARD: Final = 400
+# The pause at the hard lock is at least this long and at most QUOTA_BACKOFF_INTERVAL;
+# the margin is added so the oldest request really has aged out when polling resumes.
+MIN_QUOTA_PAUSE: Final = 60
+QUOTA_RESUME_MARGIN: Final = 5
+
+# The device reports a command with a delay (measured: 5 s after a mode change
+# /status still showed the previous mode). After a command the displayed mode
+# is held until this many seconds later, when one confirm poll reads the truth.
+CONFIRM_POLL_DELAY: Final = 20
+# The request log is written to storage this many seconds after the last change.
+REQUEST_LOG_SAVE_DELAY: Final = 30
 
 # Keys under which tokens are persisted in the config entry, so a restart
 # refreshes the session instead of sending a new password login.

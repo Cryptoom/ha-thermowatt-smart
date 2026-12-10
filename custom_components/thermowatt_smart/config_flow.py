@@ -21,15 +21,22 @@ from .const import (
     CONF_ELEMENT_KW,
     CONF_MAX_SETPOINT,
     CONF_POLL_INTERVAL,
+    CONF_QUOTA_HARD,
+    CONF_QUOTA_SOFT,
+    CONF_QUOTA_WARN,
     CONF_REFRESH_TOKEN,
     DEFAULT_APP_VERSION,
     DEFAULT_ELEMENT_KW,
     DEFAULT_POLL_INTERVAL,
+    DEFAULT_QUOTA_HARD,
+    DEFAULT_QUOTA_SOFT,
+    DEFAULT_QUOTA_WARN,
     DOMAIN,
     MAX_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
     MIN_TEMP,
 )
+from .quota import thresholds_valid
 
 # Masked input, so the password isn't shown while it is typed.
 _PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
@@ -239,30 +246,40 @@ class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class ThermowattOptionsFlow(config_entries.OptionsFlow):
-    """Element power rating (energy estimate), poll interval, manual setpoint cap."""
+    """Element power rating, poll interval, manual setpoint cap, request quota steps."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         """One form; saving it reloads the entry through its update listener."""
-        if user_input is None:
-            # `self.config_entry` only exists on options flows from HA 2024.12;
-            # the handler is the entry ID in every supported version.
-            entry = self.hass.config_entries.async_get_entry(self.handler)
-            current = dict(entry.options) if entry else {}
-            element_kw = current.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
-            # Older versions allowed shorter intervals; start the form at the
-            # interval actually in use so it can be saved unchanged.
-            interval = max(current.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL), MIN_POLL_INTERVAL)
-            interval_range = vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)
-            cap = current.get(CONF_MAX_SETPOINT)
-            shown_cap = None if cap is None else {"suggested_value": cap}
-            form = vol.Schema({
-                vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
-                vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
-                # Optional and without a default: an emptied field is left out
-                # of the saved options, which removes the cap again.
-                vol.Optional(CONF_MAX_SETPOINT, description=shown_cap): vol.All(
-                    vol.Coerce(int), vol.Range(min=MIN_TEMP)
-                ),
-            })
-            return self.async_show_form(step_id="init", data_schema=form)
-        return self.async_create_entry(title="", data=user_input)
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if thresholds_valid(
+                user_input.get(CONF_QUOTA_WARN), user_input.get(CONF_QUOTA_SOFT), user_input.get(CONF_QUOTA_HARD)
+            ):
+                return self.async_create_entry(title="", data=user_input)
+            errors["base"] = "quota_thresholds_order"
+        # `self.config_entry` only exists on options flows from HA 2024.12;
+        # the handler is the entry ID in every supported version.
+        entry = self.hass.config_entries.async_get_entry(self.handler)
+        # After a rejected save the form shows what was typed, not the saved values.
+        current = dict(user_input) if user_input is not None else dict(entry.options) if entry else {}
+        element_kw = current.get(CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW)
+        # Older versions allowed shorter intervals; start the form at the
+        # interval actually in use so it can be saved unchanged.
+        interval = max(current.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL), MIN_POLL_INTERVAL)
+        interval_range = vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)
+        cap = current.get(CONF_MAX_SETPOINT)
+        shown_cap = None if cap is None else {"suggested_value": cap}
+        count = vol.All(vol.Coerce(int), vol.Range(min=1))
+        form = vol.Schema({
+            vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
+            vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
+            # Optional and without a default: an emptied field is left out
+            # of the saved options, which removes the cap again.
+            vol.Optional(CONF_MAX_SETPOINT, description=shown_cap): vol.All(
+                vol.Coerce(int), vol.Range(min=MIN_TEMP)
+            ),
+            vol.Required(CONF_QUOTA_WARN, default=current.get(CONF_QUOTA_WARN, DEFAULT_QUOTA_WARN)): count,
+            vol.Required(CONF_QUOTA_SOFT, default=current.get(CONF_QUOTA_SOFT, DEFAULT_QUOTA_SOFT)): count,
+            vol.Required(CONF_QUOTA_HARD, default=current.get(CONF_QUOTA_HARD, DEFAULT_QUOTA_HARD)): count,
+        })
+        return self.async_show_form(step_id="init", data_schema=form, errors=errors)
