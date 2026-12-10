@@ -340,14 +340,16 @@ HEATERS = Reply(200, {"result": {"termostati": [{"seriale": "S1", "nome": "Heate
 
 
 def test_setup_with_an_unreadable_store_still_runs_with_an_empty_log(integration, ha, monkeypatch, caplog):
-    session = Session(status=[reading()], **{"user-info": [HEATERS]})
+    plan = Reply(200, {"result": {"Time_prg": "0", **{f"DayPrg_{i}": "30" * 24 for i in range(7)}}})
+    session = Session(status=[reading()], **{"user-info": [HEATERS], "raw-temperatures": [plan]})
     wire_setup(integration, monkeypatch, session, BrokenStore(None, 1, "key"))
     hass, entry = SetupHass(), SetupEntry()
 
     assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
 
     coordinator = hass.data["thermowatt_smart"]["E1"]
-    assert coordinator.client.request_counts()["total"] == 2  # user-info and one status, nothing restored
+    # user-info, one status and the first read of the weekly plan; nothing restored
+    assert coordinator.client.request_counts()["total"] == 3
     assert hass.forwarded
     assert "request log" in caplog.text.lower()
 

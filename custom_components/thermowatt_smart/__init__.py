@@ -200,6 +200,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         # The weekly plan of each heater, and the timer of its pending confirm read.
         self.schedules: dict[str, ScheduleState] = {serial: ScheduleState() for serial in self.devices}
         self._schedule_confirms: dict[str, object] = {}
+        self._schedule_timer: object = None  # the next automatic read
         # Save the request log (debounced) after every request, so a restart
         # doesn't forget what was already spent today.
         client.on_request = self._request_logged
@@ -261,6 +262,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             if callable(cancel):
                 cancel()
         self._schedule_confirms.clear()
+        if callable(self._schedule_timer):
+            self._schedule_timer()
+        self._schedule_timer = None
         await super().async_shutdown()
         if self._store is not None:
             await self._store.async_save(self.client.export_log())
@@ -554,6 +558,28 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         )
         return True
 
+    async def async_start_schedule_reads(self) -> None:
+        """Read every heater's plan now, then again every SCHEDULE_REFRESH_INTERVAL.
+
+        One request per heater each time. A heater whose plan could not be read
+        (failed, invalid, or refused by the quota guard) is tried again after
+        SCHEDULE_RETRY_INTERVAL. The status polls are not involved: a plan that
+        can't be read never makes a status poll fail.
+        """
+        await self._async_schedule_tick()
+
+    async def _async_schedule_tick(self, _now: object = None) -> None:
+        self._schedule_timer = None
+        for serial in self.devices:
+            if serial not in self.offline:
+                await self.async_read_schedule(serial)
+        retry = any(state.plan is None or state.stale for state in self.schedules.values())
+        self._schedule_timer = async_call_later(
+            self.hass,
+            SCHEDULE_RETRY_INTERVAL if retry else SCHEDULE_REFRESH_INTERVAL,
+            self._async_schedule_tick,
+        )
+
     async def _async_confirm_schedule(self, serial: str, expected: Plan, _now: object = None) -> None:
         self._schedule_confirms.pop(serial, None)
         await self.async_read_schedule(serial, expected=expected)
@@ -816,6 +842,9 @@ async def _async_start_entry(
         await coordinator.async_config_entry_first_refresh()
     else:
         coordinator.async_start_rate_limited(rate_limited)
+    # The weekly plan: read once now (the sensor shows it from the start) and
+    # again every few hours. A failure here is kept in the plan's state, not raised.
+    await coordinator.async_start_schedule_reads()
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator

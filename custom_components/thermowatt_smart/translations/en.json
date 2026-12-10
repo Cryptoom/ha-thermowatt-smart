@@ -113,6 +113,9 @@
       },
       "api_requests": {
         "name": "API requests (24 h)"
+      },
+      "schedule": {
+        "name": "Schedule"
       }
     },
     "binary_sensor": {
@@ -162,6 +165,48 @@
         "end": {
           "name": "End date",
           "description": "The date the holiday ends. It must be after today and at most 60 days ahead. A time of day is ignored: the heater takes whole days."
+        }
+      }
+    },
+    "set_schedule": {
+      "name": "Set weekly schedule",
+      "description": "Replaces the heating windows of the weekdays given and keeps the other days as the heater has them. The plan is read first, changed, checked and written; a plan that reads back empty or incomplete is never written over. Takes 3 to 4 requests and is refused at the soft and the hard request lock.",
+      "fields": {
+        "monday": {
+          "name": "Monday",
+          "description": "Heating windows on Monday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "tuesday": {
+          "name": "Tuesday",
+          "description": "Heating windows on Tuesday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "wednesday": {
+          "name": "Wednesday",
+          "description": "Heating windows on Wednesday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "thursday": {
+          "name": "Thursday",
+          "description": "Heating windows on Thursday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "friday": {
+          "name": "Friday",
+          "description": "Heating windows on Friday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "saturday": {
+          "name": "Saturday",
+          "description": "Heating windows on Saturday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "sunday": {
+          "name": "Sunday",
+          "description": "Heating windows on Sunday, e.g. 06:00-10:00, 18:00-24:00. Whole hours only. Write none for no heating window. Leave empty to keep the day as it is."
+        },
+        "window_temperature": {
+          "name": "Window temperature",
+          "description": "Temperature inside the windows given (°C). Defaults to the highest temperature the plan already has. Needed if the plan has only one temperature."
+        },
+        "tcomfort": {
+          "name": "Hold temperature (Tcomfort)",
+          "description": "Temperature held outside the heating windows in Auto (°C), the app's Tcomfort AUTO. Changing it also moves every hour of the plan that held the old value."
         }
       }
     }

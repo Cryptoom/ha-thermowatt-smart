@@ -210,6 +210,34 @@ class _EntityDescription:
     translation_key: str | None = None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _SensorDescription:
+    key: str
+    device_class: str | None = None
+    state_class: str | None = None
+    native_unit_of_measurement: str | None = None
+    entity_category: str | None = None
+    entity_registry_enabled_default: bool = True
+    translation_key: str | None = None
+
+
+class _SensorEntity(_WaterHeaterEntity):
+    pass
+
+
+class _RestoreSensor(_SensorEntity):
+    async def async_get_last_sensor_data(self):
+        return None
+
+
+class _Names:
+    """An enum-like namespace whose attributes are their own names."""
+
+    def __init__(self, *names: str) -> None:
+        for name in names:
+            setattr(self, name, name.lower())
+
+
 class _Selector:
     PASSWORD = "password"
 
@@ -258,12 +286,23 @@ def _install_stand_ins() -> None:
         EntityCategory=_EntityCategory,
         Platform=_Platform,
         UnitOfTemperature=_Celsius,
+        UnitOfEnergy=types.SimpleNamespace(KILO_WATT_HOUR="kWh"),
+        UnitOfTime=types.SimpleNamespace(MINUTES="min"),
+        SIGNAL_STRENGTH_DECIBELS_MILLIWATT="dBm",
     )
     _module(
         "homeassistant.components.binary_sensor",
         BinarySensorDeviceClass=_BinarySensorDeviceClass,
         BinarySensorEntity=_WaterHeaterEntity,
         BinarySensorEntityDescription=_EntityDescription,
+    )
+    _module(
+        "homeassistant.components.sensor",
+        RestoreSensor=_RestoreSensor,
+        SensorEntity=_SensorEntity,
+        SensorEntityDescription=_SensorDescription,
+        SensorDeviceClass=_Names("TEMPERATURE", "SIGNAL_STRENGTH", "DURATION", "ENERGY"),
+        SensorStateClass=_Names("MEASUREMENT", "TOTAL_INCREASING"),
     )
     _module(
         "homeassistant.helpers.selector",
@@ -289,6 +328,8 @@ def _install_stand_ins() -> None:
     util.dt = _module(
         "homeassistant.util.dt",
         now=lambda: datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Nicosia")),
+        utcnow=lambda: datetime.datetime.now(datetime.timezone.utc),
+        utc_from_timestamp=lambda stamp: datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc),
     )
     _module("homeassistant.helpers.device_registry", DeviceInfo=dict)
     _module(
@@ -371,6 +412,11 @@ def water_heater():
 @pytest.fixture(scope="session")
 def config_flow():
     return load("config_flow")
+
+
+@pytest.fixture(scope="session")
+def sensor():
+    return load_full("sensor")
 
 
 @pytest.fixture(scope="session")

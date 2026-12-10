@@ -166,3 +166,151 @@ def resolve_holiday_end(value: Any, today: dt.date, max_days: int = MAX_HOLIDAY_
     if end > today + dt.timedelta(days=max_days):
         raise HolidayError(f"The holiday can last at most {max_days} days (until {(today + dt.timedelta(days=max_days)).isoformat()})")
     return end
+
+
+# ------------------------------------------------------------------ comfort windows
+
+_WINDOW_PATTERN = re.compile(r"\s*([0-9]{1,2}):([0-9]{2})\s*-\s*([0-9]{1,2}):([0-9]{2})\s*")
+_NO_WINDOWS = {"none", "off", "-", ""}
+
+
+def parse_windows(value: Any) -> list[tuple[int, int]]:
+    """Heating windows as (start hour, end hour) pairs, from "06:00-10:00, 18:00-24:00" or a list of them.
+
+    The heater plans in whole hours, so every time must be on the hour; the
+    end may be 24:00. "none" (or an empty list) means no window that day.
+    Windows may not overlap; touching ones are fine. SchedulePlanError otherwise.
+    """
+    if value is None:
+        raise SchedulePlanError("No windows given")
+    if isinstance(value, str):
+        parts = [part for part in re.split(r"[,;]", value) if part.strip()]
+        if value.strip().lower() in _NO_WINDOWS:
+            return []
+    elif isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            if not isinstance(item, str):
+                raise SchedulePlanError(f"{item!r} is not a window like 06:00-10:00")
+            parts.extend(part for part in re.split(r"[,;]", item) if part.strip())
+        if len(parts) == 1 and parts[0].strip().lower() in _NO_WINDOWS:
+            return []
+    else:
+        raise SchedulePlanError(f"{value!r} is not a list of windows like 06:00-10:00")
+    windows: list[tuple[int, int]] = []
+    for part in parts:
+        if part.strip().lower() in _NO_WINDOWS:
+            raise SchedulePlanError("'none' can't be combined with other windows")
+        match = _WINDOW_PATTERN.fullmatch(part)
+        if match is None:
+            raise SchedulePlanError(f"{part.strip()!r} is not a window like 06:00-10:00")
+        start_h, start_m, end_h, end_m = (int(group) for group in match.groups())
+        if start_m or end_m:
+            raise SchedulePlanError(
+                f"{part.strip()!r}: the heater plans in whole hours, so use times on the hour (06:00-10:00)"
+            )
+        if not 0 <= start_h <= 23 or not 1 <= end_h <= 24:
+            raise SchedulePlanError(f"{part.strip()!r}: hours run from 00:00 to 24:00")
+        if start_h >= end_h:
+            raise SchedulePlanError(
+                f"{part.strip()!r}: a window must end after it starts (split one that crosses midnight "
+                "into 22:00-24:00 on one day and 00:00-02:00 on the next)"
+            )
+        windows.append((start_h, end_h))
+    windows.sort()
+    for (_, earlier_end), (later_start, _) in zip(windows, windows[1:]):
+        if later_start < earlier_end:
+            raise SchedulePlanError("Windows of one day must not overlap")
+    return windows
+
+
+def windows_to_hours(windows: list[tuple[int, int]], base: int, temperature: int) -> tuple[int, ...]:
+    """One day as 24 hourly temperatures: `temperature` inside the windows, `base` elsewhere."""
+    hours = [base] * HOURS
+    for start, end in windows:
+        for hour in range(start, end):
+            hours[hour] = temperature
+    return tuple(hours)
+
+
+def hours_to_windows(hours: tuple[int, ...], base: int) -> list[tuple[int, int, int]]:
+    """The runs of hours above `base` as (start, end, temperature); equal neighbours form one run."""
+    runs: list[tuple[int, int, int]] = []
+    start = 0
+    while start < HOURS:
+        value = hours[start]
+        end = start + 1
+        while end < HOURS and hours[end] == value:
+            end += 1
+        if value > base:
+            runs.append((start, end, value))
+        start = end
+    return runs
+
+
+def format_windows(runs: list[tuple[int, int, int]], comfort: int | None) -> str:
+    """"06:00-10:00, 18:00-24:00"; a window below the plan's highest level gets " @55"."""
+    if not runs:
+        return "none"
+    return ", ".join(
+        f"{start:02d}:00-{end:02d}:00" + ("" if temp == comfort else f" @{temp}") for start, end, temp in runs
+    )
+
+
+def describe_plan(plan: Plan) -> dict[str, Any]:
+    """The plan as readable attributes: per weekday its heating windows, plus the two levels."""
+    base, comfort = plan.base_temperature, plan.comfort_temperature
+    described: dict[str, Any] = {
+        "base_temperature": base,
+        "comfort_temperature": comfort,
+        "time_prg": plan.time_prg,
+    }
+    for index, name in enumerate(DAY_NAMES):
+        described[name] = format_windows(hours_to_windows(plan.days[index], base), comfort)
+    described["hourly"] = {name: list(plan.days[index]) for index, name in enumerate(DAY_NAMES)}
+    return described
+
+
+def check_temperature(value: int, name: str, t_min: int, t_max: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not t_min <= value <= t_max:
+        raise SchedulePlanError(f"{name} must be a whole number from {t_min} to {t_max} °C")
+    return value
+
+
+def apply_changes(
+    plan: Plan,
+    days: dict[int, list[tuple[int, int]]],
+    window_temperature: int | None = None,
+    tcomfort: int | None = None,
+    t_min: int = MIN_TEMP,
+    t_max: int = MAX_TEMP,
+) -> Plan:
+    """A new plan: the given weekdays replaced by their windows, and the hold temperature moved.
+
+    `days` maps weekday index (Monday 0) to windows; an empty list clears the
+    day to the hold temperature. A new `tcomfort` moves every hour that held
+    the old hold temperature on all days, as the app does when it saves
+    Tcomfort. Window hours get `window_temperature`, by default the plan's
+    highest level; a flat plan has none and needs one. Other days stay as read.
+    """
+    old_base = plan.base_temperature
+    new_base = old_base if tcomfort is None else check_temperature(tcomfort, "tcomfort", t_min, t_max)
+    rows = [list(day) for day in plan.days]
+    if new_base != old_base:
+        rows = [[new_base if value == old_base else value for value in row] for row in rows]
+    if days:
+        temperature = window_temperature if window_temperature is not None else plan.comfort_temperature
+        if temperature is None:
+            raise SchedulePlanError(
+                "The plan has no heating level above its hold temperature yet; give window_temperature"
+            )
+        check_temperature(temperature, "window_temperature", t_min, t_max)
+        if temperature <= new_base:
+            raise SchedulePlanError(
+                f"window_temperature ({temperature} °C) must be above the hold temperature ({new_base} °C)"
+            )
+        for index, windows in days.items():
+            if not 0 <= index < 7:
+                raise SchedulePlanError(f"{index} is not a weekday")
+            rows[index] = list(windows_to_hours(windows, new_base, temperature))
+    return Plan(tuple(tuple(row) for row in rows), plan.time_prg)

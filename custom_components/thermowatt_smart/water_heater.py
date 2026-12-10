@@ -28,7 +28,16 @@ from .const import (
     OPERATION_MODES,
 )
 from .entity import ThermowattEntity, as_float, as_int, decode_mode
-from .schedule import HolidayError, resolve_holiday_end
+from .schedule import (
+    DAY_NAMES,
+    HolidayError,
+    SchedulePlanError,
+    apply_changes,
+    check_temperature,
+    limits_from_status,
+    parse_windows,
+    resolve_holiday_end,
+)
 
 # Mode -> Cmd value with the on bit set (the inverse of decode_mode).
 MODE_CMD = {mode: family | CMD_ON_BIT for family, mode in CMD_FAMILIES.items()}
@@ -53,6 +62,14 @@ EXTRA_ATTRIBUTES = {
 }
 
 
+SERVICE_SET_SCHEDULE = "set_schedule"
+# Per weekday: windows like "06:00-10:00, 18:00-24:00" as one string or a list, or "none".
+_WINDOWS = vol.Any(str, [str])
+SET_SCHEDULE_SCHEMA = {
+    **{vol.Optional(name): _WINDOWS for name in DAY_NAMES},
+    vol.Optional("window_temperature"): vol.All(vol.Coerce(int), vol.Range(min=0, max=99)),
+    vol.Optional("tcomfort"): vol.All(vol.Coerce(int), vol.Range(min=0, max=99)),
+}
 SERVICE_SET_HOLIDAY = "set_holiday"
 # A date, a datetime or an ISO string: what the date and datetime selectors and
 # YAML give. A time of day is dropped (the cloud takes whole days).
@@ -66,6 +83,7 @@ async def async_setup_entry(
     async_add_entities(ThermowattWaterHeater(coordinator, serial) for serial in coordinator.devices)
     platform = entity_platform.async_get_current_platform()
     platform.async_register_entity_service(SERVICE_SET_HOLIDAY, SET_HOLIDAY_SCHEMA, "async_set_holiday")
+    platform.async_register_entity_service(SERVICE_SET_SCHEDULE, SET_SCHEDULE_SCHEMA, "async_set_schedule")
 
 
 # Home Assistant 2026.11 renamed the water heater temperature properties to
@@ -302,3 +320,36 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         await self._async_send("holiday", self.coordinator.client.set_holiday, self._serial, end_date)
         self.coordinator.holiday_until[self._serial] = end_date
         self._async_show_commanded({"Cmd": str(MODE_CMD["holiday"])})
+
+    async def async_set_schedule(self, **fields: Any) -> None:
+        """Change the weekly plan (service `thermowatt_smart.set_schedule`).
+
+        Weekdays given are replaced by their heating windows (whole hours);
+        the others stay as the heater has them. `tcomfort` moves the
+        temperature held outside the windows, as the app's Tcomfort does.
+        Everything is checked before the first request; then the plan is read,
+        changed, checked again and written, and a confirm read follows.
+        """
+        low, high = limits_from_status(self.status)
+        try:
+            days = {
+                index: parse_windows(fields[name])
+                for index, name in enumerate(DAY_NAMES)
+                if fields.get(name) is not None
+            }
+            window_temperature, tcomfort = fields.get("window_temperature"), fields.get("tcomfort")
+            if not days and tcomfort is None:
+                raise SchedulePlanError("Give at least one weekday (monday to sunday) or tcomfort")
+            for name, value in (("window_temperature", window_temperature), ("tcomfort", tcomfort)):
+                if value is not None:
+                    check_temperature(value, name, low, high)
+        except SchedulePlanError as err:
+            raise ServiceValidationError(str(err)) from err
+
+        def change(plan):
+            return apply_changes(plan, days, window_temperature, tcomfort, low, high)
+
+        # Saved through Tcomfort alone, the app sends Time_prg 0.
+        await self.coordinator.async_write_plan(
+            self._serial, change, tcomfort=tcomfort, time_prg=None if days else "0"
+        )

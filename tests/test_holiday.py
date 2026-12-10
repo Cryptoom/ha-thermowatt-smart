@@ -276,8 +276,11 @@ def test_the_service_is_registered_on_the_water_heater_platform(integration, ha)
 
     run(water_heater.async_setup_entry(hass, SimpleNamespace(entry_id="E1"), added.extend))
 
-    [(name, schema, func)] = ha.services
-    assert (name, func) == ("set_holiday", "async_set_holiday")
+    registered = {name: (schema, func) for name, schema, func in ha.services}
+    assert {name: func for name, (schema, func) in registered.items()} == {
+        "set_holiday": "async_set_holiday", "set_schedule": "async_set_schedule",
+    }
+    schema, func = registered["set_holiday"]
     import voluptuous as vol
 
     checked = vol.Schema(schema)

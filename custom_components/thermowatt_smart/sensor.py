@@ -29,6 +29,7 @@ from . import ThermowattCoordinator
 from .api import REQUEST_KINDS
 from .const import CONF_ELEMENT_KW, DEFAULT_ELEMENT_KW, DOMAIN
 from .entity import ThermowattEntity, as_float, as_int
+from .schedule import DAY_NAMES, describe_plan
 
 # WaterHeaterSts bit 0: the element is heating.
 HEATING_BIT = 0x01
@@ -90,6 +91,7 @@ async def async_setup_entry(
     for serial in coordinator.devices:
         new.extend(ThermowattStatusSensor(coordinator, serial, desc) for desc in STATUS_SENSORS)
         new.append(ThermowattEnergySensor(coordinator, serial, kw))
+        new.append(ThermowattScheduleSensor(coordinator, serial))
     if coordinator.devices:
         # The request count belongs to the account, not a heater; it goes
         # on the first heater's device.
@@ -216,3 +218,49 @@ class ThermowattEnergySensor(ThermowattEntity, RestoreSensor):
             if heating and seconds > 0:
                 self._kwh += self._kw * seconds / 3600
         self._counted_until = now
+
+
+class ThermowattScheduleSensor(ThermowattEntity, SensorEntity):
+    """The weekly plan: today's heating windows as the state, the whole week as attributes.
+
+    The plan is read at start, after every change made here, and then every
+    few hours (one request each, counted in the API requests sensor). It is
+    unavailable until a plan has been read. If a later read fails or returns
+    an empty plan, the last good plan stays and `stale` is true.
+    """
+
+    _attr_translation_key = "schedule"
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, coordinator: ThermowattCoordinator, serial: str) -> None:
+        super().__init__(coordinator, serial, "schedule")
+
+    @property
+    def _state(self):
+        return self.coordinator.schedules.get(self._serial)
+
+    @property
+    def available(self) -> bool:
+        # Not tied to the status poll: the plan was read separately and stays valid.
+        state = self._state
+        return state is not None and state.plan is not None
+
+    @property
+    def native_value(self) -> str | None:
+        state = self._state
+        if state is None or state.plan is None:
+            return None
+        return describe_plan(state.plan)[DAY_NAMES[dt_util.now().weekday()]]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        state = self._state
+        if state is None or state.plan is None:
+            return {}
+        attrs = describe_plan(state.plan)
+        attrs["read_at"] = dt_util.utc_from_timestamp(state.read_at).isoformat() if state.read_at else None
+        attrs["stale"] = state.stale
+        if state.error:
+            attrs["error"] = state.error
+        attrs["confirmed"] = not state.mismatch
+        return attrs
