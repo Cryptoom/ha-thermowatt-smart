@@ -339,3 +339,13 @@ def test_no_timer_is_set_once_shutdown_has_started(integration, ha):
 
     coordinator.async_expect_command(SERIAL, {"Cmd": "1"})
     assert ha.timers == []
+
+
+def test_a_confirm_read_that_fires_after_shutdown_sends_nothing(integration, ha):
+    cloud = write_cloud()
+    coordinator, client = build(integration, cloud)
+    run(coordinator.async_shutdown())
+
+    run(coordinator._async_confirm_schedule(SERIAL, None))
+
+    assert cloud.paths == [] and ha.timers == []
