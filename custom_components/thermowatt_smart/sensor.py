@@ -119,8 +119,9 @@ class ThermowattStatusSensor(ThermowattEntity, SensorEntity):
 class ThermowattApiRequestsSensor(ThermowattEntity, SensorEntity):
     """Requests this integration sent to the Thermowatt cloud in the last 24 h.
 
-    The account's daily quota (about 500, shared with the app) is the reason
-    this exists: compare it with the app's daily-limit warnings. Counted
+    The cloud's daily quota (about 400, shared with the app; whether it counts
+    per account or per device is not known) is the reason this exists: compare
+    it with the app's daily-limit warnings. Counted
     locally, so it costs no requests; the log is kept across restarts.
     `quota_level` is ok, warn, soft or hard (see the options).
     """

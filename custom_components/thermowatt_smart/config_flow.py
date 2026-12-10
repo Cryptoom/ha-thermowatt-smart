@@ -65,11 +65,14 @@ async def _login(
     app_version: str,
     device_uuid: str,
     serials: list[str] | None = None,
+    count_in: ThermowattClient | None = None,
 ) -> dict[str, str]:
     """Do one real login. Returns the token fields to store. Raises on failure.
 
     With `serials` (a list), also fetches the account's heaters (one
     /user-info request) and fills the list with their serial numbers.
+    With `count_in` (the running entry's client), the requests made here are
+    added to its 24 h request log, since they spend the same quota.
     """
     client = ThermowattClient(email, password, device_uuid, app_version)
 
@@ -82,8 +85,18 @@ async def _login(
         await hass.async_add_executor_job(_run)
     finally:
         await hass.async_add_executor_job(client.session.close)
+        if count_in is not None:
+            count_in.load_log(client.export_log())
+            if count_in.on_request is not None:
+                count_in.on_request()  # save the log
     access, refresh = client.tokens
     return {CONF_ACCESS_TOKEN: access, CONF_REFRESH_TOKEN: refresh}
+
+
+def _entry_client(hass: HomeAssistant, entry: config_entries.ConfigEntry) -> ThermowattClient | None:
+    """The running client of this entry, if it is loaded (its request log gets the flow's requests)."""
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    return None if coordinator is None else coordinator.client
 
 
 def _error_key(err: Exception) -> str:
@@ -163,6 +176,7 @@ class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     # Keep the same device id so the account doesn't
                     # accumulate a new "phone" on every reauth.
                     entry.data[CONF_DEVICE_UUID],
+                    count_in=_entry_client(self.hass, entry),
                 )
             except Exception as err:  # noqa: BLE001
                 errors["base"] = _error_key(err)
@@ -210,6 +224,7 @@ class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     # Same device id: this is still the same Home Assistant.
                     entry.data[CONF_DEVICE_UUID],
                     serials,
+                    count_in=_entry_client(self.hass, entry),
                 )
             except Exception as err:  # noqa: BLE001
                 errors["base"] = _error_key(err)

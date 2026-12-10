@@ -35,8 +35,11 @@ QUOTA_BACKOFF_INTERVAL = 3600
 #   soft: only the commands "auto" and "off" are still sent;
 #   hard: no command at all, and status polls pause until the count is below
 #         this number again (the oldest requests age out of the 24 h window).
-# With several heaters the three numbers are multiplied by the heater count,
-# because every heater adds its own status polls.
+# The numbers are not scaled by the heater count: whether the cloud counts per
+# account or per device is not known, so they stay conservative, account-wide.
+# The 24 h window is rolling. While polls are paused at the hard lock, one
+# status read of one heater per QUOTA_PROBE_INTERVAL goes out (counted, never a
+# command), so a reset on the cloud's side can be noticed.
 CONF_QUOTA_WARN: Final = "quota_warn"
 CONF_QUOTA_SOFT: Final = "quota_soft"
 CONF_QUOTA_HARD: Final = "quota_hard"
@@ -46,6 +49,7 @@ DEFAULT_QUOTA_HARD: Final = 400
 # The pause at the hard lock is at least this long and at most QUOTA_BACKOFF_INTERVAL;
 # the margin is added so the oldest request really has aged out when polling resumes.
 MIN_QUOTA_PAUSE: Final = 60
+QUOTA_PROBE_INTERVAL: Final = 3600
 QUOTA_RESUME_MARGIN: Final = 5
 
 # The device reports a command with a delay (measured: 5 s after a mode change

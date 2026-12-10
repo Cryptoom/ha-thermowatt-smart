@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 import functools
 import logging
+import threading
+import time
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
@@ -36,6 +38,7 @@ from .const import (
     MIN_POLL_INTERVAL,
     MIN_QUOTA_PAUSE,
     QUOTA_BACKOFF_INTERVAL,
+    QUOTA_PROBE_INTERVAL,
     QUOTA_RESUME_MARGIN,
     REQUEST_LOG_SAVE_DELAY,
 )
@@ -80,8 +83,18 @@ def request_log_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
 
 
 async def async_restore_request_log(store: Store, client: ThermowattClient) -> None:
-    """Load the saved request log into the client, before it sends anything."""
-    client.load_log(await store.async_load())
+    """Load the saved request log into the client, before it sends anything.
+
+    A store that can't be read must not stop the integration from starting:
+    it then starts with an empty log (and counts from now).
+    """
+    try:
+        client.load_log(await store.async_load())
+    except Exception:  # noqa: BLE001 - any storage or data fault
+        _LOGGER.warning(
+            "Could not restore the saved Thermowatt request log; counting from now on",
+            exc_info=True,
+        )
 
 
 def _same_value(left: object, right: object) -> bool:
@@ -115,8 +128,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         configured = entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
         if configured < MIN_POLL_INTERVAL:
             _LOGGER.warning(
-                "Poll interval %s s is below the %s s minimum (the account's daily "
-                "request quota is about 500); using %s s",
+                "Poll interval %s s is below the %s s minimum (the daily request "
+                "quota is about 400, shared with the app); using %s s",
                 configured, MIN_POLL_INTERVAL, MIN_POLL_INTERVAL,
             )
         self._base_interval = timedelta(seconds=max(configured, MIN_POLL_INTERVAL))
@@ -142,6 +155,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._pending: dict[str, _PendingCommand] = {}
         self._store = store
         self._quota_level_shown = LEVEL_OK
+        # While polls are paused at the hard lock: when the next hourly probe is due.
+        self._next_probe: float | None = None
+        # Commands re-check the limit under this lock right before they send.
+        self._command_lock = threading.Lock()
         # Save the request log (debounced) after every request, so a restart
         # doesn't forget what was already spent today.
         client.on_request = self._request_logged
@@ -211,8 +228,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     @property
     def quota_limits(self) -> QuotaThresholds:
-        """Warn, soft and hard limit for this account (scaled by its heater count)."""
-        return thresholds_from_options(self.config_entry.options).scaled(len(self.devices))
+        """Warn, soft and hard limit, as configured. Not scaled by the heater count:
+        the cloud's quota may be per account or per device, and that is not known."""
+        return thresholds_from_options(self.config_entry.options)
 
     def quota_sent(self) -> int:
         """Requests attempted in the last 24 h."""
@@ -257,13 +275,49 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             },
         )
 
+    def send_command(self, command: str, func, *args) -> str | None:
+        """Send one command from a worker thread; the refusal text if the quota forbids it.
+
+        The limit is read again here, under a lock, right before sending: two
+        commands that both passed the first check can't both go out at the
+        last free request.
+        """
+        with self._command_lock:
+            if (refusal := self.command_refusal(command)) is not None:
+                return refusal
+            func(*args)
+        return None
+
+    def _planned_requests(self) -> int:
+        """What one poll may spend: a status per heater, plus one token renewal."""
+        return len(self.devices) + 1
+
     def _hard_lock_pause(self) -> float | None:
-        """Seconds to pause polling at the hard lock, or None if polling may go on."""
-        hard = self.quota_limits.hard
-        if self.quota_sent() < hard:
+        """Seconds to pause polling at the hard lock, or None if polling may go on.
+
+        A poll goes ahead only if everything it may spend still fits under the
+        hard limit, so it can't overshoot it by a heater's worth of requests.
+        """
+        # Polling needs fewer than this many entries in the 24 h window.
+        room = max(1, self.quota_limits.hard - self._planned_requests() + 1)
+        if self.quota_sent() < room:
             return None
-        wait = self.client.seconds_until_below(hard) + QUOTA_RESUME_MARGIN
+        wait = self.client.seconds_until_below(room) + QUOTA_RESUME_MARGIN
         return min(max(wait, MIN_QUOTA_PAUSE), QUOTA_BACKOFF_INTERVAL)
+
+    def _probe_due(self, now: float) -> bool:
+        """While locked: True once an hour, to read one heater and see if the cloud still refuses.
+
+        The window is rolling and conservative; the cloud may reset its own
+        count at a fixed time instead. One counted status read an hour is the
+        price of noticing that. Never a command.
+        """
+        if self._next_probe is None:
+            self._next_probe = now + QUOTA_PROBE_INTERVAL
+        if now < self._next_probe:
+            return False
+        self._next_probe = now + QUOTA_PROBE_INTERVAL
+        return True
 
     # ------------------------------------------------------------------ delayed confirmation
 
@@ -324,18 +378,21 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._async_rate_limit_issue(err)
         self.async_set_update_error(UpdateFailed(f"{err}; first poll in {self.update_interval}"))
 
-    def _read_every_heater(self) -> tuple[dict[str, dict], set[str]]:
+    def _read_every_heater(self, only: str | None = None) -> tuple[dict[str, dict], set[str]]:
         """One /status per heater: the only request a poll makes.
 
         The heater list itself (/user-info) is read once, at setup. A heater
         the cloud can't reach keeps its last reading and is reported offline.
+        With `only` (the hourly probe), just that heater is read and the
+        others keep what they showed.
         """
-        readings: dict[str, dict] = {}
-        offline: set[str] = set()
         previous = self.data or {}
-        for serial in self.devices:
+        readings: dict[str, dict] = {} if only is None else dict(previous)
+        offline: set[str] = set() if only is None else set(self.offline)
+        for serial in self.devices if only is None else [only]:
             try:
                 readings[serial] = self.client.get_status(serial)
+                offline.discard(serial)
             except ThermowattDeviceOfflineError:
                 readings[serial] = previous.get(serial, {})
                 offline.add(serial)
@@ -358,14 +415,21 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     async def _async_update_data(self) -> dict[str, dict]:
         pause = self._hard_lock_pause()
-        if pause is not None:
+        probe = False
+        if pause is None:
+            self._next_probe = None
+        elif not self._probe_due(time.time()):
             # At the hard lock nothing more is sent: wait until the oldest
             # requests have aged out of the 24 h window, keep what we know.
             self.update_interval = timedelta(seconds=pause)
             self.async_update_quota_state()
             return self.data or {}
+        else:
+            probe = True
         try:
-            data, offline = await self.hass.async_add_executor_job(self._read_every_heater)
+            data, offline = await self.hass.async_add_executor_job(
+                self._read_every_heater, next(iter(self.devices)) if probe else None
+            )
         except ThermowattAuthError as err:
             # Stops polling and asks the user to re-authenticate. We never
             # retry a password login automatically.
@@ -397,6 +461,15 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if self.rate_limited:
             self._async_rate_limit_issue(None)
         self.rate_limited = False
+        if probe and (pause := self._hard_lock_pause()) is not None:
+            _LOGGER.info(
+                "Thermowatt answered a status probe while the local request count is at "
+                "the hard limit (%s in 24 h); the cloud may have reset its own count. "
+                "Polling stays paused until the local count drops.",
+                self.quota_sent(),
+            )
+            self.update_interval = timedelta(seconds=pause)
+            return data
         if self.update_interval != self._base_interval:
             _LOGGER.info("Thermowatt poll recovered; back to %s interval", self._base_interval)
             self.update_interval = self._base_interval

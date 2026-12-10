@@ -115,15 +115,6 @@ def test_quota_thresholds_come_from_the_options(integration, ha):
     assert coordinator.quota_level() == "soft"
 
 
-def test_thresholds_grow_with_the_number_of_heaters(integration, ha):
-    two = DEVICES + [{"seriale": "S2", "nome": "Second", "type": "TMEC"}]
-    coordinator, client, session, store = build(integration, ha, devices=two)
-    fill(client, 600)
-    assert coordinator.quota_level() == "ok"
-    fill(client, 740)
-    assert coordinator.quota_level() == "warn"
-
-
 @pytest.mark.parametrize(
     ("count", "key"), [(370, "quota_warn"), (390, "quota_soft"), (400, "quota_hard")]
 )
@@ -178,10 +169,11 @@ def test_at_the_hard_lock_no_status_request_goes_out(integration, ha):
     coordinator, client, session, store = build(integration, ha, status=[reading("17")])
     poll(coordinator)  # one real reading first
     before = coordinator.data
-    # 400 entries; the oldest ages out in about 100 s.
+    # 399 entries (a poll needs room for a status read and a token renewal, so
+    # this is the lock for one heater); the oldest ages out in about 100 s.
     now = time.time()
     client._sent.clear()
-    client._sent.extend([(now - DAY + 100, "status")] + [(now - 50 - i * 0.001, "status") for i in range(399)])
+    client._sent.extend([(now - DAY + 100, "status")] + [(now - 50 - i * 0.001, "status") for i in range(398)])
     session.asked.clear()
 
     poll(coordinator)
@@ -195,11 +187,11 @@ def test_at_the_hard_lock_no_status_request_goes_out(integration, ha):
 def test_polling_resumes_at_the_normal_interval_once_the_count_is_below_the_hard_lock(integration, ha):
     coordinator, client, session, store = build(integration, ha, status=[reading("17"), reading("65")])
     poll(coordinator)
-    fill(client, 400)
-    poll(coordinator)  # paused
+    fill(client, 399)
+    poll(coordinator)  # paused: 399 plus a status read and a renewal would pass 400
     assert coordinator.update_interval != coordinator.base_interval
 
-    fill(client, 399)
+    fill(client, 398)
     poll(coordinator)
 
     assert coordinator.data[SERIAL]["Cmd"] == "65"
@@ -211,7 +203,7 @@ def test_the_pause_is_never_longer_than_an_hour_and_never_shorter_than_a_minute(
     now = time.time()
     # Oldest entry ages out in 5 s: the pause is raised to the minimum.
     client._sent.clear()
-    client._sent.extend([(now - DAY + 5, "status")] + [(now - 50 - i * 0.001, "status") for i in range(399)])
+    client._sent.extend([(now - DAY + 5, "status")] + [(now - 50 - i * 0.001, "status") for i in range(398)])
     poll(coordinator)
     assert coordinator.update_interval == timedelta(seconds=60)
     # All entries fresh: one hour at most, then look again.

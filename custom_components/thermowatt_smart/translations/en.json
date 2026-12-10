@@ -57,11 +57,11 @@
         },
         "data_description": {
           "element_kw": "Used only to estimate energy use from heating time.",
-          "poll_interval": "240-3600. The account's daily request quota is about 500 and is shared with the app, so don't go lower. 300 or more is recommended.",
+          "poll_interval": "240-3600. The daily request quota is about 400 and is shared with the app, so don't go lower. 300 or more is recommended.",
           "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint (but never less than the heater's own minimum). The app and the auto schedule are not limited by it.",
           "quota_warn": "Shows a Repairs notice and sets the API requests sensor's quota_level to warn. Nothing is refused yet. Default 370.",
           "quota_soft": "From here only the commands auto and off are still sent; eco, manual, holiday and temperature changes are refused. Default 390.",
-          "quota_hard": "From here no command is sent and status polls pause until the count drops below this number again. Must be at least the soft lock; the warning must be below the soft lock. Default 400. With several heaters all three numbers are multiplied by the heater count."
+          "quota_hard": "From here no command is sent, and status polls pause as soon as one more poll could pass this number (once a rolling hour, one status read still goes out), until the count has dropped again. Must be at least the soft lock; the warning must be below the soft lock. Default 400. The numbers are the same for any number of heaters."
         }
       }
     },
@@ -136,11 +136,11 @@
   "issues": {
     "rate_limited": {
       "title": "Thermowatt is limiting requests for this account",
-      "description": "The Thermowatt cloud refused requests because the account's request quota is used up (about 500 a day, shared with the app). Readings are paused and Home Assistant checks again {retry}; commands are refused until then. This notice clears itself when readings resume.\n\nIf it keeps happening, raise the poll interval under the integration's **Configure** (currently {interval} s) and close the app when you're not using it. The **API requests (24 h)** sensor shows how many requests Home Assistant sent."
+      "description": "The Thermowatt cloud refused requests because the daily request quota is used up (about 400 a day, shared with the app). Readings are paused and Home Assistant checks again {retry}; commands are refused until then. This notice clears itself when readings resume.\n\nIf it keeps happening, raise the poll interval under the integration's **Configure** (currently {interval} s) and close the app when you're not using it. The **API requests (24 h)** sensor shows how many requests Home Assistant sent."
     },
     "quota_warn": {
       "title": "Thermowatt request count is getting high",
-      "description": "{count} requests went to the Thermowatt cloud in the last 24 hours. The daily quota is limited (about 500, shared with the app). At {soft} only the commands auto and off are still sent, at {hard} all commands stop and status polls pause. The count is shown by the **API requests (24 h)** sensor and includes every request this integration sent in the last 24 hours (the app's own requests are not visible to it). This notice clears itself when the count falls below {warn}."
+      "description": "{count} requests went to the Thermowatt cloud in the last 24 hours. The daily quota is limited (about 400, shared with the app). At {soft} only the commands auto and off are still sent, at {hard} all commands stop and status polls pause. The count is shown by the **API requests (24 h)** sensor and includes every request this integration sent in the last 24 hours (the app's own requests are not visible to it). This notice clears itself when the count falls below {warn}."
     },
     "quota_soft": {
       "title": "Thermowatt commands are limited (soft lock)",

@@ -242,7 +242,7 @@ class ThermowattClient:
     def load_log(self, saved: Any, now: float | None = None) -> None:
         """Merge a log from `export_log` into this one. Damaged data is ignored.
 
-        Entries older than 24 h, or from the future, are dropped.
+        Entries older than 24 h are dropped; entries from the future count as now.
         """
         if not isinstance(saved, dict):
             return
@@ -255,9 +255,11 @@ class ThermowattClient:
             stamp, kind = entry
             if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
                 continue
-            if not isinstance(kind, str) or not now - _DAY < stamp <= now + 60:
+            if not isinstance(kind, str) or stamp <= now - _DAY:
                 continue
-            loaded.append((float(stamp), kind))
+            # A stamp from the future (the clock was set back since it was
+            # written) still counts: as a request made just now.
+            loaded.append((min(float(stamp), now), kind))
         since = saved.get("counting_since")
         with self._sent_lock:
             self._sent = deque(sorted([*self._sent, *loaded], key=lambda item: item[0]))
@@ -283,9 +285,14 @@ class ThermowattClient:
             return max(0.0, self._sent[excess][0] + _DAY - now)
 
     def _send(self, method: str, url: str, headers: dict[str, str], **kwargs) -> requests.Response:
+        # One call here is one counted request. If the cloud ever answered with
+        # a redirect that `requests` follows, the extra hop is not counted.
         now = time.time()
         with self._sent_lock:
             self._prune_sent(now)
+            if self._sent:
+                # Keep the log in time order even if the clock ran backwards.
+                now = max(now, self._sent[-1][0])
             self._sent.append((now, _request_kind(method, url)))
         if self.on_request is not None:
             try:

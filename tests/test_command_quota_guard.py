@@ -116,18 +116,6 @@ def test_the_locks_follow_the_configured_thresholds(integration):
     refused(entity.async_set_operation_mode("auto"))
 
 
-def test_the_locks_scale_with_the_number_of_heaters(integration):
-    two = DEVICES + [{"seriale": "S2", "nome": "Second", "type": "TMEC"}]
-    entity, client = heater(integration, total=779, devices=two)
-
-    asyncio.run(entity.async_set_operation_mode("eco"))
-
-    client.total = 780
-    refused(entity.async_set_operation_mode("eco"))
-    client.total = 800
-    refused(entity.async_set_operation_mode("auto"))
-
-
 def test_a_command_that_crosses_a_lock_updates_the_repairs_issue(integration, ha):
     entity, client = heater(integration, total=389)
 

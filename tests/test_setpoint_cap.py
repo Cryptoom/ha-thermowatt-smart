@@ -47,6 +47,10 @@ class Coordinator:
     def command_refusal(self, command):
         return None
 
+    def send_command(self, command, func, *args):
+        func(*args)
+        return None
+
     def async_update_quota_state(self):
         pass
 

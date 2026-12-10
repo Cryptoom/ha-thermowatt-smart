@@ -184,12 +184,18 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         if (refusal := self.coordinator.command_refusal(command)) is not None:
             raise HomeAssistantError(refusal)
         try:
-            await self.hass.async_add_executor_job(func, *args)
+            # Checked once more in the worker, under a lock, right before the
+            # request: a parallel command may have used the last free one.
+            refusal = await self.hass.async_add_executor_job(
+                self.coordinator.send_command, command, func, *args
+            )
         except ThermowattApiError as err:
             raise HomeAssistantError(f"Thermowatt command failed: {err}") from err
         finally:
             # The command spent a request, maybe the one that crosses a limit.
             self.coordinator.async_update_quota_state()
+        if refusal is not None:
+            raise HomeAssistantError(refusal)
         # No status poll here: right after a command the cloud still reports
         # the old state. The coordinator confirms it with one poll later.
 

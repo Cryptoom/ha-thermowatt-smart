@@ -28,13 +28,6 @@ def test_level_by_request_count(quota, sent, level):
     assert quota.QuotaThresholds(370, 390, 400).level(sent) == level
 
 
-def test_thresholds_scale_with_the_number_of_heaters(quota):
-    scaled = quota.QuotaThresholds(370, 390, 400).scaled(2)
-    assert (scaled.warn, scaled.soft, scaled.hard) == (740, 780, 800)
-    # No heaters never scales below one.
-    assert quota.QuotaThresholds(370, 390, 400).scaled(0).hard == 400
-
-
 def test_options_set_the_thresholds(quota):
     got = quota.thresholds_from_options({"quota_warn": 100, "quota_soft": 120, "quota_hard": 150})
     assert (got.warn, got.soft, got.hard) == (100, 120, 150)
@@ -129,7 +122,7 @@ def test_entries_older_than_24_hours_are_dropped_on_load(api):
 @pytest.mark.parametrize(
     "saved",
     [None, {}, {"sent": "x"}, {"sent": [["a", "status"], [1], None, [True, "status"], [float("nan"), "status"]]},
-     {"sent": [[time.time() + 10 * DAY, "status"]]}, []],
+     [], {"sent": [[1e400, "status"]]}],
 )
 def test_a_damaged_log_is_ignored_not_fatal(api, saved):
     client = client_with(api, Session())

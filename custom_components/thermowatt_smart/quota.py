@@ -44,10 +44,6 @@ class QuotaThresholds:
     soft: int = DEFAULT_QUOTA_SOFT
     hard: int = DEFAULT_QUOTA_HARD
 
-    def scaled(self, heaters: int) -> QuotaThresholds:
-        factor = max(1, heaters)
-        return QuotaThresholds(self.warn * factor, self.soft * factor, self.hard * factor)
-
     def level(self, sent: int) -> str:
         if sent >= self.hard:
             return LEVEL_HARD
