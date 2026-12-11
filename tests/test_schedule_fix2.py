@@ -99,17 +99,6 @@ def test_the_frost_limit_of_a_plan_follows_the_status_range(schedule):
     assert schedule.parse_plan(REAL_PLAN).has_frost_hours is False
 
 
-def test_adaptive_polling_uses_the_fallback_while_a_plan_holds_frost_hours(schedule):
-    frost, normal = schedule.parse_plan(FROST), schedule.parse_plan(REAL_PLAN)
-
-    def seconds(plans):
-        return schedule.adaptive_seconds(plans, MONDAY, inside=180, outside=480, fallback=300)
-
-    assert seconds([normal]) == 180
-    assert seconds([frost]) == 300
-    assert seconds([normal, frost]) == 300
-
-
 def test_the_sensor_says_when_a_plan_cannot_be_edited(integration, sensor, ha):
     entity, _ = sensor_for(integration, sensor, FROST)
     attrs = entity.extra_state_attributes

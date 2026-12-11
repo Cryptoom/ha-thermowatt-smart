@@ -50,7 +50,7 @@
         "data": {
           "element_kw": "Heating element power (kW)",
           "poll_interval": "Poll interval (seconds)",
-          "adaptive_poll": "Adaptive polling",
+          "command_spacing_minutes": "Spacing between switching events (minutes)",
           "max_setpoint": "Highest manual temperature (°C, optional)",
           "holiday_days": "Holiday length from the mode picker (days)",
           "quota_warn": "Request warning at (per 24 h)",
@@ -59,13 +59,13 @@
         },
         "data_description": {
           "element_kw": "Used only to estimate energy use from heating time.",
-          "poll_interval": "240-3600. The daily request quota is about 400 and is shared with the app, so don't go lower. 300 or more is recommended.",
-          "adaptive_poll": "Off by default. On: every 180 s inside a comfort window of the weekly plan, every 480 s outside it, every 60 s for 5 minutes after a command. The poll interval above is then only used until a plan has been read. Needs the daily request budget in the README; with more than about 8 comfort hours a day it sends more requests than 300 s. At the warning level of the request quota it falls back to 480 s.",
+          "poll_interval": "600-3600. Thermowatt asks for no status read more often than every 10 minutes, so 600 is both the minimum and the default. A saved lower value is raised to 600.",
+          "command_spacing_minutes": "10-60, default 30. Thermowatt asks for the heating element to be switched no more than once every 30 minutes. The first write command (mode, temperature, holiday, schedule) opens a switching event; further commands within 2 minutes belong to it and go out at once. A later command before the spacing has ended is held and sent when it ends (the newest of each kind wins; a restart loses it). A schedule change is refused instead of held.",
           "max_setpoint": "Leave empty to use the heater's own limit. Home Assistant then never sends a higher manual setpoint (but never less than the heater's own minimum). The app and the auto schedule are not limited by it.",
           "holiday_days": "How many days choosing the Holiday mode lasts. 1-60, default 14. The heater returns to its schedule by itself afterwards. To pick an end date, use the thermowatt_smart.set_holiday service.",
-          "quota_warn": "Shows a Repairs notice and sets the API requests sensor's quota_level to warn. Nothing is refused yet. Default 370.",
-          "quota_soft": "From here only the commands auto and off are still sent; eco, manual, holiday and temperature changes are refused. Default 390.",
-          "quota_hard": "From here no command is sent, and status polls pause as soon as one more poll could pass this number, until the count has dropped again. Once the count is at this number (or the cloud itself refuses requests), one status read an hour still goes out to notice a reset on the cloud's side; it costs about 2 requests (token renewal and status). At least 100 and at least the soft lock; the warning must be below the soft lock. Default 400. The numbers are the same for any number of heaters."
+          "quota_warn": "Shows a Repairs notice and sets the API requests sensor's quota_level to warn. Nothing is refused yet. Default 200.",
+          "quota_soft": "From here only the commands auto and off are still sent; eco, manual, holiday and temperature changes are refused. Default 230.",
+          "quota_hard": "From here no command is sent, and status polls pause as soon as one more poll could pass this number, until the count has dropped again. Once the count is at this number (or the cloud itself refuses requests), one status read an hour still goes out to notice a reset on the cloud's side; it costs about 2 requests (token renewal and status). At least 100 and at least the soft lock; the warning must be below the soft lock. Default 250. The numbers are the same for any number of heaters."
         }
       }
     },

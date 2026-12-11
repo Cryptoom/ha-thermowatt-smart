@@ -14,8 +14,8 @@ DAY = 86400
 # ------------------------------------------------------------------ thresholds
 
 
-def test_default_thresholds_are_370_390_400(const):
-    assert (const.DEFAULT_QUOTA_WARN, const.DEFAULT_QUOTA_SOFT, const.DEFAULT_QUOTA_HARD) == (370, 390, 400)
+def test_default_thresholds_are_200_230_250(const):
+    assert (const.DEFAULT_QUOTA_WARN, const.DEFAULT_QUOTA_SOFT, const.DEFAULT_QUOTA_HARD) == (200, 230, 250)
     assert not hasattr(const, "COMMAND_QUOTA_GUARD")
 
 
@@ -46,7 +46,7 @@ def test_options_set_the_thresholds(quota):
 )
 def test_unusable_option_values_fall_back_to_the_defaults(quota, options):
     got = quota.thresholds_from_options(options)
-    assert (got.warn, got.soft, got.hard) == (370, 390, 400)
+    assert (got.warn, got.soft, got.hard) == (200, 230, 250)
 
 
 def test_soft_may_equal_hard(quota):
@@ -234,22 +234,22 @@ def run(coro):
 
 def test_the_form_offers_the_quota_thresholds_with_their_defaults(config_flow):
     form = run(options_flow(config_flow).async_step_init(None))
-    filled_in = form["data_schema"]({"element_kw": 3.6, "poll_interval": 300})
-    assert (filled_in["quota_warn"], filled_in["quota_soft"], filled_in["quota_hard"]) == (370, 390, 400)
+    filled_in = form["data_schema"]({"element_kw": 3.6, "poll_interval": 600})
+    assert (filled_in["quota_warn"], filled_in["quota_soft"], filled_in["quota_hard"]) == (200, 230, 250)
 
 
 def test_the_form_starts_from_the_saved_thresholds(config_flow):
     Entry.options = {"quota_warn": 100, "quota_soft": 120, "quota_hard": 150}
     try:
         form = run(options_flow(config_flow).async_step_init(None))
-        filled_in = form["data_schema"]({"element_kw": 3.6, "poll_interval": 300})
+        filled_in = form["data_schema"]({"element_kw": 3.6, "poll_interval": 600})
         assert (filled_in["quota_warn"], filled_in["quota_soft"], filled_in["quota_hard"]) == (100, 120, 150)
     finally:
         Entry.options = {}
 
 
 def good_input(**changes):
-    return {"element_kw": 3.6, "poll_interval": 300, "quota_warn": 370, "quota_soft": 390,
+    return {"element_kw": 3.6, "poll_interval": 600, "quota_warn": 200, "quota_soft": 230,
             "quota_hard": 400, **changes}
 
 

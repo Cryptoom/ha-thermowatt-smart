@@ -8,6 +8,7 @@ import datetime
 from datetime import timedelta
 import functools
 import logging
+import math
 import threading
 import time
 
@@ -38,20 +39,20 @@ from .const import (
     CONF_APP_VERSION,
     CONF_DEVICE_UUID,
     CONF_DEVICES,
-    ADAPTIVE_AFTER_COMMAND_SECONDS,
-    ADAPTIVE_AFTER_COMMAND_WINDOW,
-    ADAPTIVE_INSIDE_SECONDS,
-    ADAPTIVE_OUTSIDE_SECONDS,
-    CONF_ADAPTIVE_POLL,
+    COMMAND_GROUP_SECONDS,
+    CONF_COMMAND_SPACING_MINUTES,
     CONF_HOLIDAY_DAYS,
     CONF_POLL_INTERVAL,
     CONF_REFRESH_TOKEN,
     CONFIRM_POLL_DELAY,
+    DEFAULT_COMMAND_SPACING_MINUTES,
     DEFAULT_HOLIDAY_DAYS,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
     MAX_BACKOFF_INTERVAL,
+    MAX_COMMAND_SPACING_MINUTES,
     MAX_HOLIDAY_DAYS,
+    MIN_COMMAND_SPACING_MINUTES,
     MIN_HOLIDAY_DAYS,
     MIN_POLL_INTERVAL,
     MIN_QUOTA_PAUSE,
@@ -63,12 +64,12 @@ from .const import (
     SCHEDULE_REFRESH_INTERVAL,
     SCHEDULE_RETRY_INTERVAL,
 )
+from .commands import DeferredCommand
 from .quota import LEVEL_HARD, LEVEL_OK, QuotaThresholds, command_refusal, thresholds_from_options
 from .schedule import (
     Plan,
     SchedulePlanError,
     ScheduleState,
-    adaptive_seconds,
     limits_from_status,
     parse_plan,
     retry_delay,
@@ -84,6 +85,10 @@ _RATE_LIMITED_WRITE = (
 )
 QUOTA_ISSUE = "quota"
 STORAGE_VERSION = 1
+# Besides the request log the store keeps, per heater serial, when the last
+# switching event started and the last weekly plan written but not yet seen back.
+STORE_EVENTS = "command_events"
+STORE_PLANS = "written_plans"
 PLATFORMS = [Platform.WATER_HEATER, Platform.SENSOR, Platform.BINARY_SENSOR]
 
 
@@ -118,19 +123,23 @@ def request_log_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}.requests_{entry.entry_id}")
 
 
-async def async_restore_request_log(store: Store, client: ThermowattClient) -> None:
+async def async_restore_request_log(store: Store, client: ThermowattClient) -> dict | None:
     """Load the saved request log into the client, before it sends anything.
 
     A store that can't be read must not stop the integration from starting:
-    it then starts with an empty log (and counts from now).
+    it then starts with an empty log (and counts from now). Returns what was
+    saved (for the coordinator's own part of it), or None.
     """
     try:
-        client.load_log(await store.async_load())
+        saved = await store.async_load()
+        client.load_log(saved)
     except Exception:  # noqa: BLE001 - any storage or data fault
         _LOGGER.warning(
             "Could not restore the saved Thermowatt request log; counting from now on",
             exc_info=True,
         )
+        return None
+    return saved if isinstance(saved, dict) else None
 
 
 def _holiday_days(options) -> int:
@@ -172,9 +181,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     ) -> None:
         configured = entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
         if configured < MIN_POLL_INTERVAL:
-            _LOGGER.warning(
-                "Poll interval %s s is below the %s s minimum (the daily request "
-                "quota is about 400, shared with the app); using %s s",
+            _LOGGER.info(
+                "Poll interval %s s is below the %s s minimum (Thermowatt asks for "
+                "no more than one status read every 10 minutes); using %s s",
                 configured, MIN_POLL_INTERVAL, MIN_POLL_INTERVAL,
             )
         self._base_interval = timedelta(seconds=max(configured, MIN_POLL_INTERVAL))
@@ -183,11 +192,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         )
         self.client: ThermowattClient = client
         # Refresh the token early enough that one poll lands before expiry.
-        self._adaptive = bool(entry.options.get(CONF_ADAPTIVE_POLL, False))
-        self._fast_until = 0.0
-        # The slowest interval in use decides how early a token must be renewed.
-        slowest = max(self._base_interval.total_seconds(), ADAPTIVE_OUTSIDE_SECONDS if self._adaptive else 0)
-        client.refresh_margin = slowest + 60
+        client.refresh_margin = self._base_interval.total_seconds() + 60
         self.devices = {d["seriale"]: d.get("nome", "Boiler") for d in devices if d.get("seriale")}
         # /user-info "type", e.g. "TMEC"; shown as the model ID on the device page.
         self.device_types = {d["seriale"]: d.get("type") for d in devices if d.get("seriale")}
@@ -224,6 +229,14 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._schedule_timer: object = None  # the next automatic read
         # Set when shutdown starts: no timer may be set after that, or it outlives the entry.
         self._closing = False
+        # Write commands per heater: when the open switching event started, and
+        # the commands held back until the spacing ends (latest wins per kind).
+        self._event_start: dict[str, float] = {}
+        self._deferred: dict[str, dict[str, DeferredCommand]] = {}
+        self._deferred_until: dict[str, float] = {}
+        self._deferred_timers: dict[str, object] = {}
+        # When a poll may go out again after the cloud refused requests.
+        self._cloud_next_poll: float | None = None
         # Save the request log (debounced) after every request, so a restart
         # doesn't forget what was already spent today.
         client.on_request = self._request_logged
@@ -234,30 +247,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         return self._base_interval
 
     def normal_interval(self) -> timedelta:
-        """The interval between polls when nothing is wrong.
+        """The interval between polls when nothing is wrong: the configured one.
 
-        The configured one, unless adaptive polling is on: then 60 s for a few
-        minutes after a command, 180 s inside a comfort window and 480 s
-        outside. Above the "ok" quota level the slow interval is used and
-        there are no fast polls, so adaptive polling never makes a tight
-        quota worse. Without a plan for every heater the configured interval
-        applies.
+        There is no faster polling of any kind: Thermowatt asks for no more
+        than one status read every 10 minutes.
         """
-        if not self._adaptive:
-            return self._base_interval
-        if self.quota_level() != LEVEL_OK:
-            return timedelta(seconds=ADAPTIVE_OUTSIDE_SECONDS)
-        if time.time() < self._fast_until:
-            return timedelta(seconds=ADAPTIVE_AFTER_COMMAND_SECONDS)
-        plans = [self.schedules[serial].plan if serial in self.schedules else None for serial in self.devices]
-        seconds = adaptive_seconds(
-            plans,
-            self._local_now(),
-            inside=ADAPTIVE_INSIDE_SECONDS,
-            outside=ADAPTIVE_OUTSIDE_SECONDS,
-            fallback=int(self._base_interval.total_seconds()),
-        )
-        return timedelta(seconds=seconds)
+        return self._base_interval
 
     @property
     def _issue_id(self) -> str:
@@ -299,7 +294,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     @callback
     def _async_schedule_save(self) -> None:
         if self._store is not None:
-            self._store.async_delay_save(self.client.export_log, REQUEST_LOG_SAVE_DELAY)
+            self._store.async_delay_save(self.export_state, REQUEST_LOG_SAVE_DELAY)
 
     async def async_shutdown(self) -> None:
         """Stop timers and write the request log out before unloading."""
@@ -315,9 +310,152 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if callable(self._schedule_timer):
             self._schedule_timer()
         self._schedule_timer = None
+        # Held commands are dropped, not sent: a restart loses them.
+        for cancel in self._deferred_timers.values():
+            if callable(cancel):
+                cancel()
+        self._deferred_timers.clear()
+        self._deferred.clear()
+        self._deferred_until.clear()
         await super().async_shutdown()
         if self._store is not None:
-            await self._store.async_save(self.client.export_log())
+            await self._store.async_save(self.export_state())
+
+    # ------------------------------------------------------------------ stored state
+
+    def export_state(self) -> dict:
+        """The request log plus the command spacing and unconfirmed plans, as plain JSON data."""
+        data = self.client.export_log()
+        data[STORE_EVENTS] = dict(self._event_start)
+        data[STORE_PLANS] = {
+            serial: state.written.payload() for serial, state in self.schedules.items() if state.written is not None
+        }
+        return data
+
+    def restore_state(self, saved: dict | None, now: float | None = None) -> None:
+        """Take the command spacing and the unconfirmed plans back from the store. Damaged data is ignored."""
+        if not isinstance(saved, dict):
+            return
+        now = time.time() if now is None else now
+        events = saved.get(STORE_EVENTS)
+        for serial, start in (events.items() if isinstance(events, dict) else ()):
+            if serial not in self.devices or isinstance(start, bool) or not isinstance(start, (int, float)):
+                continue
+            if not math.isfinite(start):
+                continue
+            start = min(float(start), now)  # a clock that ran backwards
+            if now - start < self.command_spacing:
+                self._event_start[serial] = start
+        plans = saved.get(STORE_PLANS)
+        for serial, payload in (plans.items() if isinstance(plans, dict) else ()):
+            if serial not in self.schedules:
+                continue
+            try:
+                validate_payload(payload)
+                self.schedules[serial].written = parse_plan(payload)
+            except SchedulePlanError:
+                continue
+
+    # ------------------------------------------------------------------ command spacing
+
+    @property
+    def command_spacing(self) -> float:
+        """Seconds between two switching events of one heater, from the options (10 to 60 minutes)."""
+        try:
+            minutes = int(self.config_entry.options.get(CONF_COMMAND_SPACING_MINUTES, DEFAULT_COMMAND_SPACING_MINUTES))
+        except (TypeError, ValueError):
+            minutes = DEFAULT_COMMAND_SPACING_MINUTES
+        return float(min(max(minutes, MIN_COMMAND_SPACING_MINUTES), MAX_COMMAND_SPACING_MINUTES) * 60)
+
+    def command_slot(self, serial: str, now: float | None = None) -> float | None:
+        """None if a write command for this heater may go out now, else the epoch time it may.
+
+        It may if no event is open, if it is within COMMAND_GROUP_SECONDS of the
+        open event's start (the same event), or once the spacing has passed.
+        While commands are already held, a new one joins them.
+        """
+        now = time.time() if now is None else now
+        start = self._event_start.get(serial)
+        if start is None:
+            return None
+        allowed = start + self.command_spacing
+        if serial in self._deferred:
+            return max(allowed, now)
+        elapsed = now - start
+        if elapsed < COMMAND_GROUP_SECONDS or elapsed >= self.command_spacing:
+            return None
+        return allowed
+
+    def claim_event(self, serial: str, now: float | None = None) -> float | None:
+        """Open a switching event if none is open (call right before sending); returns what to hand to release_event."""
+        now = time.time() if now is None else now
+        previous = self._event_start.get(serial)
+        if previous is None or now - previous >= self.command_spacing:
+            self._event_start[serial] = now
+            self._async_schedule_save()
+        return previous
+
+    def release_event(self, serial: str, previous: float | None) -> None:
+        """Nothing was sent after all: put the event start back as it was."""
+        if previous is None:
+            self._event_start.pop(serial, None)
+        else:
+            self._event_start[serial] = previous
+        self._async_schedule_save()
+
+    def deferred_state(self, serial: str) -> tuple[list[str], float | None]:
+        """The kinds of command held for this heater and when they will go out."""
+        return list(self._deferred.get(serial, {})), self._deferred_until.get(serial)
+
+    @callback
+    def async_defer_command(self, serial: str, kind: str, command: DeferredCommand, until: float) -> None:
+        """Hold a write command until `until`; a later one of the same kind replaces it."""
+        batch = self._deferred.setdefault(serial, {})
+        batch.pop(kind, None)
+        batch[kind] = command
+        self._deferred_until[serial] = until
+        if serial not in self._deferred_timers:
+            timer = self._call_later(max(until - time.time(), 0), functools.partial(self._async_fire_deferred, serial))
+            if timer is not None:
+                self._deferred_timers[serial] = timer
+        self.async_update_listeners()
+
+    async def _async_fire_deferred(self, serial: str, _now: object = None) -> None:
+        """The spacing has ended: send what was held as one new event."""
+        self._deferred_timers.pop(serial, None)
+        self._deferred_until.pop(serial, None)
+        batch = self._deferred.pop(serial, None)
+        if self._closing or not batch:
+            return
+        previous = self._event_start.get(serial)
+        self._event_start[serial] = time.time()
+        sent: list[DeferredCommand] = []
+        for kind, held in batch.items():
+            if self.rate_limited:
+                _LOGGER.warning("Held Thermowatt command %s dropped: the cloud is rate limiting", kind)
+                break
+            try:
+                refusal = await self.hass.async_add_executor_job(self.send_command, held.command, held.func, *held.args)
+            except ThermowattApiError as err:
+                _LOGGER.warning("Held Thermowatt command %s failed and is dropped: %s", kind, err)
+                continue
+            finally:
+                self.async_update_quota_state()
+            if refusal is not None:
+                _LOGGER.warning("Held Thermowatt command %s dropped: %s", kind, refusal)
+                continue
+            sent.append(held)
+        if sent:
+            changes: dict[str, str] = {}
+            for held in sent:
+                if held.after_send is not None:
+                    held.after_send()
+                changes.update(held.changes)
+            self.async_expect_command(serial, changes)
+            self._async_schedule_save()
+        else:
+            self.release_event(serial, previous)
+        self.async_update_listeners()
 
     # ------------------------------------------------------------------ request quota
 
@@ -526,12 +664,19 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         state.parse_failures = 0
         state.next_try = now + SCHEDULE_REFRESH_INTERVAL
         self._check_pending_hold(state, plan, now)
-        if expected is not None:
-            state.mismatch = plan.days != expected.days
-            if state.mismatch:
+        # The plan written last is compared on every read until one shows it:
+        # the confirm read, or after a restart the first read of all.
+        target = expected if expected is not None else state.written
+        if target is not None:
+            was_mismatch = state.mismatch
+            state.mismatch = plan.days != target.days
+            if not state.mismatch and state.written is not None:
+                state.written = None
+                self._async_schedule_save()
+            elif state.mismatch and not was_mismatch:
                 _LOGGER.warning(
-                    "The Thermowatt heater %s does not show the schedule that was just written; "
-                    "the app may have changed it at the same time", serial,
+                    "The Thermowatt heater %s does not show the schedule that was written; "
+                    "the cloud may be slow or the app may have changed it at the same time", serial,
                 )
         self.async_update_listeners()
         return state
@@ -597,6 +742,16 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         needed = 3 if tcomfort is not None else 2
         if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
             raise HomeAssistantError(refusal)
+        if (until := self.command_slot(serial)) is not None:
+            # A plan change is several requests; it is refused, not held back.
+            allowed = dt_util.as_local(dt_util.utc_from_timestamp(until)).strftime("%H:%M")
+            raise HomeAssistantError(
+                f"Thermowatt asks for no more than one switching event every "
+                f"{round(self.command_spacing / 60)} minutes per heater; the schedule can be "
+                f"changed again from {allowed}. Nothing was written."
+            )
+        event_before: float | None = None
+        claimed = wrote = False
         try:
             refusal, raw = await self.hass.async_add_executor_job(
                 self._guarded, "schedule", self.client.get_schedule, serial
@@ -638,18 +793,21 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 validate_payload(payload)
             except SchedulePlanError as err:
                 raise HomeAssistantError(f"{err}. Nothing was written.") from err
+            event_before, claimed = self.claim_event(serial), True
             if hold_changes:
                 refusal, _ = await self.hass.async_add_executor_job(
                     self._guarded, "tcomfort", self.client.set_tcomfort, serial, tcomfort
                 )
                 if refusal is not None:
                     raise HomeAssistantError(refusal)
+                wrote = True
             try:
                 refusal, _ = await self.hass.async_add_executor_job(
                     self._guarded, "schedule", self.client.set_schedule, serial, payload
                 )
                 if refusal is not None:
                     raise HomeAssistantError(refusal)
+                wrote = True
             except (SchedulePlanError, ThermowattApiError, HomeAssistantError) as err:
                 if hold_changes:
                     message = (
@@ -664,10 +822,15 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         except ThermowattApiError as err:
             raise HomeAssistantError(f"Thermowatt schedule request failed: {err}") from err
         finally:
+            if claimed and not wrote:
+                self.release_event(serial, event_before)
             self.async_update_quota_state()
         written = Plan(new_plan.days, payload["Time_prg"], new_plan.floor)
         # Shown as written; the confirm read some seconds later is the truth.
         state.plan, state.read_at, state.stale, state.error, state.mismatch = written, time.time(), False, None, False
+        # Not confirmed until a read returns it; kept in the store across a restart.
+        state.written = written
+        self._async_schedule_save()
         if hold_changes:
             state.pending_hold = None
         # A plan-only write leaves a half written hold in place: keep the hint.
@@ -747,7 +910,6 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if previous is not None and callable(previous.cancel_confirm):
             previous.cancel_confirm()
         pending = _PendingCommand(expected=dict(changes))
-        self._fast_until = time.time() + ADAPTIVE_AFTER_COMMAND_WINDOW
         pending.cancel_confirm = self._call_later(CONFIRM_POLL_DELAY, functools.partial(self._async_confirm, serial))
         self._pending[serial] = pending
 
@@ -756,7 +918,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if pending is None:
             return
         pending.cancel_confirm = None
-        if self._hard_lock_pause() is not None:
+        if self.rate_limited or self._hard_lock_pause() is not None:
             # No request to spare; the next regular poll is the truth.
             self._pending.pop(serial, None)
             return
@@ -781,12 +943,19 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 del self._pending[serial]  # the device caught up
                 continue
             reading.update(pending.expected)
+        for serial, batch in self._deferred.items():
+            reading = readings.get(serial)
+            if reading is None or serial in offline:
+                continue
+            for held in batch.values():
+                reading.update(held.changes)
 
     @callback
     def async_start_rate_limited(self, err: ThermowattRateLimitError) -> None:
         """Start after a rate limit at setup: no data yet, first poll after the backoff."""
         self.rate_limited = True
         self._back_off(err.retry_after, quota=err.daily)
+        self._cloud_next_poll = time.time() + self.update_interval.total_seconds()
         self._async_rate_limit_issue(err)
         self.async_set_update_error(UpdateFailed(f"{err}; first poll in {self.update_interval}"))
 
@@ -826,6 +995,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self.update_interval = min(wanted, ceiling)
 
     async def _async_update_data(self) -> dict[str, dict]:
+        if self.rate_limited and self._cloud_next_poll is not None and time.time() + 5 < self._cloud_next_poll:
+            # The cloud itself refused requests: whatever the local count says,
+            # nothing goes out before the next scheduled poll (the probe).
+            return self.data or {}
         pause = self._hard_lock_pause()
         probe = False
         if pause is None:
@@ -858,6 +1031,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 )
             self.rate_limited = True
             self._back_off(err.retry_after, quota=err.daily)
+            self._cloud_next_poll = time.time() + self.update_interval.total_seconds()
             self._async_rate_limit_issue(err)
             raise UpdateFailed(f"{err}; backing off to {self.update_interval}") from err
         except ThermowattApiError as err:
@@ -877,6 +1051,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if self.rate_limited:
             self._async_rate_limit_issue(None)
         self.rate_limited = False
+        self._cloud_next_poll = None
         if probe and (pause := self._hard_lock_pause()) is not None:
             _LOGGER.info(
                 "Thermowatt answered a status probe while the local request count is at "
@@ -888,8 +1063,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             return data
         normal = self.normal_interval()
         if self.update_interval != normal:
-            if not self._adaptive or (self.update_interval or normal) > normal:
-                _LOGGER.info("Thermowatt poll recovered; back to %s interval", normal)
+            _LOGGER.info("Thermowatt poll recovered; back to %s interval", normal)
             self.update_interval = normal
         return data
 
@@ -905,22 +1079,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     # What was already sent today counts from the first request on.
     store = request_log_store(hass, entry)
-    await async_restore_request_log(store, client)
+    saved = await async_restore_request_log(store, client)
     try:
-        return await _async_start_entry(hass, entry, client, store)
+        return await _async_start_entry(hass, entry, client, store, saved)
     except BaseException:
         # A setup that fails (cloud 5xx, no heaters yet) is retried by Home
         # Assistant every ~80 s, each time with a new client. Its requests
         # were spent all the same and must reach the next attempt's log.
         try:
-            await store.async_save(client.export_log())
+            extras = {key: saved[key] for key in (STORE_EVENTS, STORE_PLANS) if saved and key in saved}
+            await store.async_save({**client.export_log(), **extras})
         except Exception:  # noqa: BLE001 - never hide the real failure
             _LOGGER.warning("Could not save the Thermowatt request log after a failed setup", exc_info=True)
         raise
 
 
 async def _async_start_entry(
-    hass: HomeAssistant, entry: ConfigEntry, client: ThermowattClient, store: Store
+    hass: HomeAssistant, entry: ConfigEntry, client: ThermowattClient, store: Store, saved: dict | None = None
 ) -> bool:
     data = entry.data
 
@@ -987,6 +1162,7 @@ async def _async_start_entry(
             hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_DEVICES: heaters})
 
     coordinator = ThermowattCoordinator(hass, entry, client, devices, store)
+    coordinator.restore_state(saved)
     if rate_limited is None:
         await coordinator.async_config_entry_first_refresh()
     else:

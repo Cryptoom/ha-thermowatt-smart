@@ -262,5 +262,5 @@ class ThermowattScheduleSensor(ThermowattEntity, SensorEntity):
         attrs["stale"] = state.stale
         if state.error:
             attrs["error"] = state.error
-        attrs["confirmed"] = not state.mismatch
+        attrs["confirmed"] = state.confirmed
         return attrs

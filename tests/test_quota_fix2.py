@@ -155,7 +155,7 @@ def test_a_hard_limit_below_the_minimum_is_not_valid(quota):
 
 def test_saved_options_with_a_tiny_hard_limit_fall_back_to_the_defaults(quota):
     got = quota.thresholds_from_options({"quota_warn": 10, "quota_soft": 20, "quota_hard": 30})
-    assert (got.warn, got.soft, got.hard) == (370, 390, 400)
+    assert (got.warn, got.soft, got.hard) == (200, 230, 250)
 
 
 def options_flow(config_flow):
@@ -166,7 +166,7 @@ def options_flow(config_flow):
 
 
 def good_input(**changes):
-    return {"element_kw": 3.6, "poll_interval": 300, "quota_warn": 370, "quota_soft": 390,
+    return {"element_kw": 3.6, "poll_interval": 600, "quota_warn": 200, "quota_soft": 230,
             "quota_hard": 400, **changes}
 
 

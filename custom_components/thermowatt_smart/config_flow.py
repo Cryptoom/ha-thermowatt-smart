@@ -21,7 +21,10 @@ from .const import (
     CONF_ELEMENT_KW,
     CONF_HOLIDAY_DAYS,
     CONF_MAX_SETPOINT,
-    CONF_ADAPTIVE_POLL,
+    CONF_COMMAND_SPACING_MINUTES,
+    DEFAULT_COMMAND_SPACING_MINUTES,
+    MAX_COMMAND_SPACING_MINUTES,
+    MIN_COMMAND_SPACING_MINUTES,
     CONF_POLL_INTERVAL,
     CONF_QUOTA_HARD,
     CONF_QUOTA_SOFT,
@@ -303,6 +306,13 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
             max(_whole_number(current.get(CONF_HOLIDAY_DAYS), DEFAULT_HOLIDAY_DAYS), MIN_HOLIDAY_DAYS),
             MAX_HOLIDAY_DAYS,
         )
+        spacing = min(
+            max(
+                _whole_number(current.get(CONF_COMMAND_SPACING_MINUTES), DEFAULT_COMMAND_SPACING_MINUTES),
+                MIN_COMMAND_SPACING_MINUTES,
+            ),
+            MAX_COMMAND_SPACING_MINUTES,
+        )
         cap = current.get(CONF_MAX_SETPOINT)
         shown_cap = None if cap is None else {"suggested_value": cap}
         count = vol.All(vol.Coerce(int), vol.Range(min=1))
@@ -310,7 +320,9 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
         form = vol.Schema({
             vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
             vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
-            vol.Required(CONF_ADAPTIVE_POLL, default=bool(current.get(CONF_ADAPTIVE_POLL, False))): bool,
+            vol.Required(CONF_COMMAND_SPACING_MINUTES, default=spacing): vol.All(
+                vol.Coerce(int), vol.Range(min=MIN_COMMAND_SPACING_MINUTES, max=MAX_COMMAND_SPACING_MINUTES)
+            ),
             # Optional and without a default: an emptied field is left out
             # of the saved options, which removes the cap again.
             vol.Optional(CONF_MAX_SETPOINT, description=shown_cap): vol.All(

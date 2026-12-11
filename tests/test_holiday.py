@@ -306,7 +306,7 @@ def options_flow(config_flow):
 
 
 def good(**changes):
-    return {"element_kw": 3.6, "poll_interval": 300, "quota_warn": 370, "quota_soft": 390,
+    return {"element_kw": 3.6, "poll_interval": 600, "quota_warn": 200, "quota_soft": 230,
             "quota_hard": 400, **changes}
 
 

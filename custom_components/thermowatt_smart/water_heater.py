@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from . import ThermowattCoordinator
 from .api import ThermowattApiError
+from .commands import DeferredCommand
 from .const import (
     CMD_FAMILIES,
     CMD_ON_BIT,
@@ -214,6 +215,10 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         # from here, shown while the heater is on holiday and it hasn't passed.
         if self.current_operation == "holiday" and (end := self.coordinator.holiday_end_for(self._serial)):
             attributes["holiday_until"] = end.isoformat()
+        # Write commands held back by the 30 minute command spacing (see the README).
+        kinds, until = self.coordinator.deferred_state(self._serial)
+        attributes["deferred_commands"] = kinds
+        attributes["deferred_until"] = dt_util.utc_from_timestamp(until).isoformat() if until is not None else None
         return attributes
 
     @callback
@@ -225,8 +230,23 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             self._manual_setpoint = setpoint
         super()._handle_coordinator_update()
 
-    async def _async_send(self, command: str, func, *args) -> None:
-        """Send one command ("temperature" or the mode name) unless the quota forbids it."""
+    async def _async_send(
+        self,
+        kind: str,
+        command: str,
+        func,
+        *args,
+        changes: dict[str, str] | None = None,
+        after_send=None,
+    ) -> bool:
+        """Send one write command ("temperature" or the mode name), or hold it; True if it went out now.
+
+        `kind` ("mode", "setpoint", "holiday") is what a held command is
+        replaced by. A command that comes after the group window of the open
+        switching event but before the spacing has ended is held and sent by
+        the coordinator when it ends; `changes` is what the heater shows
+        meanwhile and `after_send` runs once it really went out.
+        """
         if self.coordinator.rate_limited:
             # Don't spend more of an exhausted quota; nothing is queued.
             raise HomeAssistantError(
@@ -237,21 +257,46 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         # out, at the hard lock nothing (see quota.py).
         if (refusal := self.coordinator.command_refusal(command)) is not None:
             raise HomeAssistantError(refusal)
+        changes = changes or {}
+        if (until := self.coordinator.command_slot(self._serial)) is not None:
+            self.coordinator.async_defer_command(
+                self._serial, kind, DeferredCommand(command, func, args, changes, after_send), until
+            )
+            self._async_show_deferred(changes)
+            return False
+        event_before = self.coordinator.claim_event(self._serial)
+        sent = False
         try:
             # Checked once more in the worker, under a lock, right before the
             # request: a parallel command may have used the last free one.
             refusal = await self.hass.async_add_executor_job(
                 self.coordinator.send_command, command, func, *args
             )
+            sent = refusal is None
         except ThermowattApiError as err:
             raise HomeAssistantError(f"Thermowatt command failed: {err}") from err
         finally:
+            if not sent:
+                self.coordinator.release_event(self._serial, event_before)
             # The command spent a request, maybe the one that crosses a limit.
             self.coordinator.async_update_quota_state()
         if refusal is not None:
             raise HomeAssistantError(refusal)
+        if after_send is not None:
+            after_send()
+        if changes:
+            self._async_show_commanded(changes)
         # No status poll here: right after a command the cloud still reports
         # the old state. The coordinator confirms it with one poll later.
+        return True
+
+    @callback
+    def _async_show_deferred(self, changes: dict[str, str]) -> None:
+        """Show a held command as if it were sent; the coordinator keeps it on screen until it goes out."""
+        status = self.status
+        if status and changes:
+            status.update(changes)
+        self.async_write_ha_state()
 
     @callback
     def _async_show_commanded(self, changes: dict[str, str]) -> None:
@@ -273,6 +318,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         temp = round(float(kwargs[ATTR_TEMPERATURE]))
+        previous = self._manual_setpoint
         if self.current_operation != "manual":
             # Automations and scripts can still call the service directly.
             raise ServiceValidationError(
@@ -284,11 +330,15 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
                 f"{temp} °C is outside this heater's range "
                 f"({self.min_temp:g}-{self.max_temp:g} °C)"
             )
-        await self._async_send("temperature", self.coordinator.client.set_temperature, self._serial, temp)
         self._manual_setpoint = temp
-        self._async_show_commanded(
-            {"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(temp), "T_dsrd": str(temp)}
-        )
+        try:
+            await self._async_send(
+                "setpoint", "temperature", self.coordinator.client.set_temperature, self._serial, temp,
+                changes={"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(temp), "T_dsrd": str(temp)},
+            )
+        except HomeAssistantError:
+            self._manual_setpoint = previous
+            raise
 
     async def async_set_operation_mode(self, operation_mode: str) -> None:
         setpoint = self._manual_setpoint
@@ -303,27 +353,28 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             # The heater's last manual setpoint may have been set higher in
             # the app; the cap applies to whatever is sent from here.
             setpoint = min(setpoint, int(self.max_temp))
-        await self._async_send(
-            operation_mode, self.coordinator.client.set_mode, self._serial, operation_mode, setpoint
-        )
-        if operation_mode == "holiday":
-            self.coordinator.holiday_until[self._serial] = self.coordinator.default_holiday_end()
-        else:
-            self.coordinator.holiday_until.pop(self._serial, None)
         if operation_mode == "manual":
-            self._async_show_commanded(
-                {"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(setpoint), "T_dsrd": str(setpoint)}
-            )
+            changes = {"Cmd": str(MODE_CMD["manual"]), "T_SetPoint": str(setpoint), "T_dsrd": str(setpoint)}
         elif operation_mode in MODE_CMD:
             # The target in eco/auto/holiday comes from the heater; leave it
             # until the next poll.
-            self._async_show_commanded({"Cmd": str(MODE_CMD[operation_mode])})
-        elif operation_mode == "off":
+            changes = {"Cmd": str(MODE_CMD[operation_mode])}
+        else:
             # Off = the current family with the on bit cleared. If the current
             # Cmd is unknown, don't guess; the next poll shows it.
             cmd = as_int(self.status.get("Cmd"))
-            if cmd is not None and (cmd & ~CMD_ON_BIT) in CMD_FAMILIES:
-                self._async_show_commanded({"Cmd": str(cmd & ~CMD_ON_BIT)})
+            changes = {"Cmd": str(cmd & ~CMD_ON_BIT)} if cmd is not None and (cmd & ~CMD_ON_BIT) in CMD_FAMILIES else {}
+
+        def sent() -> None:
+            if operation_mode == "holiday":
+                self.coordinator.holiday_until[self._serial] = self.coordinator.default_holiday_end()
+            else:
+                self.coordinator.holiday_until.pop(self._serial, None)
+
+        await self._async_send(
+            "mode", operation_mode, self.coordinator.client.set_mode, self._serial, operation_mode, setpoint,
+            changes=changes, after_send=sent,
+        )
 
     async def async_set_holiday(self, end: Any) -> None:
         """Holiday until a date (service `thermowatt_smart.set_holiday`).
@@ -338,9 +389,14 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             )
         except HolidayError as err:
             raise ServiceValidationError(str(err)) from err
-        await self._async_send("holiday", self.coordinator.client.set_holiday, self._serial, end_date)
-        self.coordinator.holiday_until[self._serial] = end_date
-        self._async_show_commanded({"Cmd": str(MODE_CMD["holiday"])})
+
+        def sent() -> None:
+            self.coordinator.holiday_until[self._serial] = end_date
+
+        await self._async_send(
+            "holiday", "holiday", self.coordinator.client.set_holiday, self._serial, end_date,
+            changes={"Cmd": str(MODE_CMD["holiday"])}, after_send=sent,
+        )
 
     async def async_set_schedule(self, **fields: Any) -> None:
         """Change the weekly plan (service `thermowatt_smart.set_schedule`).

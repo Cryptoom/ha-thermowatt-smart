@@ -49,6 +49,18 @@ class Coordinator:
     def command_refusal(self, command):
         return None
 
+    def command_slot(self, serial):
+        return None
+
+    def claim_event(self, serial):
+        return None
+
+    def release_event(self, serial, previous):
+        pass
+
+    def deferred_state(self, serial):
+        return [], None
+
     def default_holiday_end(self):
         return datetime.date(2026, 12, 24)
 
@@ -185,23 +197,23 @@ def options_form(config_flow, saved: dict) -> vol.Schema:
 def test_options_form_saves_no_cap_when_the_field_is_empty(config_flow):
     form = options_form(config_flow, {"max_setpoint": 60})
 
-    saved = form({"element_kw": 3.0, "poll_interval": 300})
+    saved = form({"element_kw": 3.0, "poll_interval": 600})
 
     assert "max_setpoint" not in saved
-    assert saved["element_kw"] == 3.0 and saved["poll_interval"] == 300
+    assert saved["element_kw"] == 3.0 and saved["poll_interval"] == 600
 
 
 def test_options_form_accepts_a_cap(config_flow):
     form = options_form(config_flow, {})
 
-    assert form({"element_kw": 3.0, "poll_interval": 300, "max_setpoint": "60"})["max_setpoint"] == 60
+    assert form({"element_kw": 3.0, "poll_interval": 600, "max_setpoint": "60"})["max_setpoint"] == 60
 
 
 def test_options_form_refuses_a_cap_below_the_lowest_temperature(config_flow):
     form = options_form(config_flow, {})
 
     with pytest.raises(vol.Invalid):
-        form({"element_kw": 3.0, "poll_interval": 300, "max_setpoint": 19})
+        form({"element_kw": 3.0, "poll_interval": 600, "max_setpoint": 19})
 
 
 def test_options_form_shows_the_saved_cap(config_flow):

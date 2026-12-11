@@ -15,13 +15,15 @@ DEFAULT_APP_VERSION: Final = "3.16"  # MyThermowatt version as of 2026-11
 
 # The vendor's daily request quota is undocumented. Other projects measured a
 # "Daily request limit exceeded" rejection after ~469 requests in a UTC day,
-# and two rejections in three days at 60 s polling (~1,500/day). The app
-# probably shares the same quota. 300 s is ~290 polls/day plus token
-# refreshes; the 240 s minimum keeps even worst-case volume under ~460/day.
-# Configurable in the options flow; saved values below the minimum are raised.
+# and two rejections in three days at 60 s polling (~1,500/day). The quota is
+# per device (serial) and shared with the vendor's phone apps. Thermowatt
+# support (11.12.2026): reading status more often than every 10 minutes is not
+# justified, and excessive requests may be restricted. So 600 s is both the
+# default and the floor: ~144 polls/day plus token refreshes. A saved value
+# below it (older versions allowed 240 s) is raised to it when the entry loads.
 CONF_POLL_INTERVAL = "poll_interval"
-DEFAULT_POLL_INTERVAL = 300  # seconds
-MIN_POLL_INTERVAL = 240
+DEFAULT_POLL_INTERVAL = 600  # seconds
+MIN_POLL_INTERVAL = 600
 MAX_POLL_INTERVAL = 3600
 # Backoff ceilings: transient errors / HTTP 429, and an exhausted daily quota
 # (reset time unknown; one probe an hour costs at most 24 requests a day).
@@ -43,9 +45,13 @@ QUOTA_BACKOFF_INTERVAL = 3600
 CONF_QUOTA_WARN: Final = "quota_warn"
 CONF_QUOTA_SOFT: Final = "quota_soft"
 CONF_QUOTA_HARD: Final = "quota_hard"
-DEFAULT_QUOTA_WARN: Final = 370
-DEFAULT_QUOTA_SOFT: Final = 390
-DEFAULT_QUOTA_HARD: Final = 400
+# The defaults leave room for the phone apps, which spend from the same device
+# quota and which this count can't see: at 600 s polling Home Assistant itself
+# needs about 150 to 160 requests a day. Entries saved with other numbers keep
+# them (nothing is migrated).
+DEFAULT_QUOTA_WARN: Final = 200
+DEFAULT_QUOTA_SOFT: Final = 230
+DEFAULT_QUOTA_HARD: Final = 250
 # The hard limit can't be set lower than this. The hourly status probe and the
 # reserve for a poll need room under it; with a tiny limit the log would stay
 # above it for good and polling would never resume.
@@ -61,14 +67,21 @@ QUOTA_RESUME_MARGIN: Final = 5
 # is held until this many seconds later, when one confirm poll reads the truth.
 CONFIRM_POLL_DELAY: Final = 20
 
-# Adaptive polling (an option, off by default): poll faster while a comfort
-# window is running, slower outside it, and fast for a few minutes after a
-# command. The seconds below replace the poll interval while it is on.
-CONF_ADAPTIVE_POLL: Final = "adaptive_poll"
-ADAPTIVE_INSIDE_SECONDS: Final = 180
-ADAPTIVE_OUTSIDE_SECONDS: Final = 480
-ADAPTIVE_AFTER_COMMAND_SECONDS: Final = 60
-ADAPTIVE_AFTER_COMMAND_WINDOW: Final = 300
+# Switching the heating element: Thermowatt support (11.12.2026) asks for no
+# more than one switching event per 30 minutes per heater. A write command
+# (operation mode, setpoint, holiday, weekly plan) starts an event when none is
+# open; further write commands within COMMAND_GROUP_SECONDS of its start belong
+# to the same event and go out at once (an automation that sets mode and
+# setpoint two seconds apart). A later one before COMMAND_SPACING_SECONDS have
+# passed since the start is held and sent when the spacing ends.
+# The spacing is an option (minutes, owner decision 11.12.2026); the seconds
+# below are its default.
+CONF_COMMAND_SPACING_MINUTES: Final = "command_spacing_minutes"
+DEFAULT_COMMAND_SPACING_MINUTES: Final = 30
+MIN_COMMAND_SPACING_MINUTES: Final = 10
+MAX_COMMAND_SPACING_MINUTES: Final = 60
+COMMAND_SPACING_SECONDS: Final = DEFAULT_COMMAND_SPACING_MINUTES * 60
+COMMAND_GROUP_SECONDS: Final = 120
 # The request log is written to storage this many seconds after the last change.
 REQUEST_LOG_SAVE_DELAY: Final = 30
 

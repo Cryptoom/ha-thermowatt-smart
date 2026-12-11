@@ -159,6 +159,12 @@ class ScheduleState:
     mismatch: bool = False  # the confirm read after a write did not show what was written
     parse_failures: int = 0  # reads in a row that returned a plan that is not valid (reset by a good one)
     pending_hold: int | None = None  # a hold temperature that went out while its plan write failed
+    written: Plan | None = None  # the plan written last, until a read shows it (kept across restarts)
+
+    @property
+    def confirmed(self) -> bool:
+        """False from a write until a read returns the written plan (or while a read shows another)."""
+        return self.written is None and not self.mismatch
 
 
 def retry_delay(failures: int, base: int, cap: int) -> int:
@@ -413,23 +419,3 @@ def apply_changes(
 def in_comfort_window(plan: Plan, local_now: dt.datetime) -> bool:
     """True while the plan holds this hour above its base (hold) temperature."""
     return plan.days[local_now.weekday()][local_now.hour] > plan.base_temperature
-
-
-def adaptive_seconds(
-    plans: list[Plan | None],
-    local_now: dt.datetime,
-    *,
-    inside: int,
-    outside: int,
-    fallback: int,
-) -> int:
-    """Poll interval for the current hour.
-
-    `inside` while any heater is in a comfort window, `outside` otherwise.
-    Without a valid plan for every heater nothing is known about the hour,
-    so the configured `fallback` applies. So it does for a plan with frost
-    hours: it is not one this integration can read the windows of reliably.
-    """
-    if not plans or any(plan is None or plan.has_frost_hours for plan in plans):
-        return fallback
-    return inside if any(in_comfort_window(plan, local_now) for plan in plans) else outside

@@ -323,15 +323,6 @@ def test_the_sensor_state_follows_the_weekday(integration, sensor, ha, monkeypat
     assert shown == ["08:00-09:00"] + ["none"] * 6
 
 
-def test_the_adaptive_interval_follows_the_weekday(schedule):
-    plan = schedule.parse_plan(MONDAY_ONLY)
-
-    def seconds(when):
-        return schedule.adaptive_seconds([plan], when, inside=180, outside=480, fallback=300)
-
-    assert [seconds(when) for when in WEEK_2026] == [180] + [480] * 6
-
-
 # ------------------------------------------------------------------ payload check, small corrections
 
 

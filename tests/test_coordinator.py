@@ -34,11 +34,16 @@ class Hass:
         return func(*args)
 
 
+# These tests were written against the old defaults (370 / 390 / 400); the new
+# defaults (200 / 230 / 250) are tested in test_app_reserve.py.
+LEGACY_QUOTA = {"quota_warn": 370, "quota_soft": 390, "quota_hard": 400}
+
+
 class Entry:
     entry_id = "E1"
 
     def __init__(self, options=None) -> None:
-        self.options = options or {}
+        self.options = {**LEGACY_QUOTA, **(options or {})}
         self.data = {}
 
 
@@ -86,10 +91,12 @@ def test_http_429_also_marks_the_account_rate_limited_and_raises_the_issue(integ
     assert coordinator.update_interval > coordinator.base_interval
 
 
-def test_the_account_recovers_with_the_next_good_poll(integration, ha):
+def test_the_account_recovers_with_the_next_good_poll(integration, ha, monkeypatch):
     coordinator, client, session, store = build(integration, ha, status=[DAILY, reading()])
 
     poll(coordinator)
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + 3700)  # the poll the backoff scheduled
     poll(coordinator)
 
     assert coordinator.rate_limited is False
