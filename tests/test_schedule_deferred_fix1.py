@@ -292,3 +292,20 @@ def test_a_programming_error_after_the_hold_request_left_keeps_the_event_open(in
     assert any(r.path == "/tcomfort" for r in cloud.requests)  # the request did go out
     assert entity.coordinator._event_start == {SERIAL: START + SPACING}  # so the spacing is not handed back
     assert issue(ha)["translation_key"] == "command_dropped_maybe_changed"
+
+
+def test_a_programming_error_after_a_direct_request_left_keeps_the_event(integration, ha, clock):
+    # The held path keeps its event through event_open; the direct path relies on the finally clause.
+    entity, cloud = make(integration)
+    real = entity.coordinator.client.set_tcomfort
+
+    def sent_then_broken(serial, value):
+        real(serial, value)
+        raise RuntimeError("bug after the request")
+
+    entity.coordinator.client.set_tcomfort = sent_then_broken
+    with pytest.raises(RuntimeError):
+        run(entity.async_set_schedule(tcomfort=40))
+
+    assert any(r.path == "/tcomfort" for r in cloud.requests)
+    assert SERIAL in entity.coordinator._event_start  # the heater may have switched: the spacing runs
