@@ -121,6 +121,17 @@ def test_the_spacing_ends_exactly_at_1800_seconds(integration, ha, clock):
     assert entity.coordinator.command_slot(SERIAL) is None
 
 
+def test_a_command_at_exactly_the_spacing_goes_out_and_opens_the_next_event(integration, ha, clock):
+    entity, cloud = make(integration)
+    run(entity.async_set_operation_mode("eco"))
+
+    clock(SPACING)
+    run(entity.async_set_operation_mode("auto"))
+
+    assert sent(cloud) == ["POST /eco", "POST /auto"]
+    assert entity.coordinator._event_start == {SERIAL: START + SPACING}
+
+
 # ------------------------------------------------------------------ holding back
 
 
