@@ -262,5 +262,8 @@ class ThermowattScheduleSensor(ThermowattEntity, SensorEntity):
         attrs["stale"] = state.stale
         if state.error:
             attrs["error"] = state.error
-        attrs["confirmed"] = state.confirmed
+        # A plan that is held is not on the heater yet: what is shown is not confirmed either.
+        pending = self.coordinator.schedule_held(self._serial)
+        attrs["confirmed"] = state.confirmed and not pending
+        attrs["pending"] = pending
         return attrs

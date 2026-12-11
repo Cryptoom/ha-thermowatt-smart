@@ -88,6 +88,11 @@ _RATE_LIMITED_WRITE = (
 )
 QUOTA_ISSUE = "quota"
 COMMAND_DROPPED_ISSUE = "command_dropped"
+COMMAND_DROPPED_MAYBE_CHANGED_ISSUE = "command_dropped_maybe_changed"
+
+
+def _frost_refusal(plan) -> str:
+    return f"The plan holds frost hours below {plan.floor} °C; change it in the Thermowatt app first"
 STORAGE_VERSION = 1
 # Besides the request log the store keeps, per heater serial, when the last
 # switching event started and the last weekly plan written but not yet seen back.
@@ -418,6 +423,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             self._event_start[serial] = previous
         self._async_schedule_save()
 
+    def schedule_held(self, serial: str) -> bool:
+        """True while a set_schedule call waits for the end of the command spacing."""
+        return "schedule" in self._deferred.get(serial, {})
+
     def deferred_state(self, serial: str) -> tuple[list[str], float | None]:
         """The kinds of command held for this heater and when they will go out."""
         return list(self._deferred.get(serial, {})), self._deferred_until.get(serial)
@@ -462,13 +471,16 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         needed = 3 if any(r.tcomfort is not None for r in requests) else 2
         if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
             raise HomeAssistantError(refusal)
-        plan = self.schedules[serial].plan
-        if plan is not None and not plan.has_frost_hours:
+        state = self.schedules[serial]
+        if (plan := state.plan) is not None:
+            if plan.has_frost_hours:
+                raise ServiceValidationError(_frost_refusal(plan))
             low, high = limits_from_status((self.data or {}).get(serial))
             try:
                 apply_requests(plan, requests, low, high)
             except SchedulePlanError as err:
-                raise ServiceValidationError(str(err)) from err
+                read = f" (checked against the plan read at {self._local_clock(state.read_at)})" if state.read_at else ""
+                raise ServiceValidationError(f"{err}{read}") from err
         self.async_defer_command(
             serial, "schedule", DeferredCommand("schedule", None, (), {}, schedule=requests), until
         )
@@ -532,6 +544,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         dropped: list[tuple[str, DeferredCommand]] = []
         reason = ""
         unclear = False
+        maybe_changed = False  # something of a dropped command may have reached the heater
         for kind, held in batch.items():
             if self._closing:
                 dropped.append((kind, held))
@@ -549,7 +562,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                     dropped.append((kind, held))
                     reason = str(err) if isinstance(err, HomeAssistantError) else f"it failed ({err!r})"
                     # The heater may have switched even though the plan was not completed.
-                    unclear = unclear or bool(getattr(err, "event_open", not isinstance(err, HomeAssistantError)))
+                    plan_open = bool(getattr(err, "event_open", False))
+                    unclear = unclear or plan_open
+                    maybe_changed = maybe_changed or plan_open
                 continue
             try:
                 refusal = await self.hass.async_add_executor_job(self.send_command, held.command, held.func, *held.args)
@@ -563,6 +578,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 dropped.append((kind, held))
                 reason = f"it failed ({err})"
                 unclear = unclear or isinstance(err, ThermowattUncertainError)
+                maybe_changed = maybe_changed or isinstance(err, ThermowattUncertainError)
                 continue
             finally:
                 self.async_update_quota_state()
@@ -579,7 +595,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 changes.update(held.changes)
             if any(held.schedule is None for held in sent):
                 self.async_expect_command(serial, changes)  # a plan write has its own confirm read
-        self._async_drop_held(serial, dropped, reason, sent=sent, notify=not self._closing)
+        self._async_drop_held(
+            serial, dropped, reason, sent=sent, notify=not self._closing, maybe_changed=maybe_changed
+        )
         if sent:
             # What went out is what the heater has now: the base for what is held next.
             base = self._held_base.get(serial)
@@ -610,11 +628,15 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         *,
         sent: list[DeferredCommand] | None = None,
         notify: bool = True,
+        maybe_changed: bool = False,
     ) -> None:
         """Held commands that will never go out: put the display back to what the heater showed, and say so.
 
         Without this the heater would keep showing the dropped values until the
         next poll. A command of the same batch that did go out keeps its values.
+        `maybe_changed`: part of a dropped command may have reached the heater
+        (a hold temperature went out, or the cloud did not answer clearly), so
+        the notice must not say that the heater was not changed.
         """
         if not dropped:
             return
@@ -651,7 +673,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 is_fixable=False,
                 is_persistent=False,
                 severity=ir.IssueSeverity.WARNING,
-                translation_key=COMMAND_DROPPED_ISSUE,
+                translation_key=COMMAND_DROPPED_MAYBE_CHANGED_ISSUE if maybe_changed else COMMAND_DROPPED_ISSUE,
                 translation_placeholders={"kinds": kinds, "reason": reason},
             )
         self.async_update_listeners()
@@ -915,6 +937,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         """Now in Home Assistant's time zone (overridden in tests)."""
         return dt_util.now()
 
+    @staticmethod
+    def _local_clock(epoch: float) -> str:
+        return dt_util.as_local(dt_util.utc_from_timestamp(epoch)).strftime("%H:%M")
+
     async def async_write_plan(
         self,
         serial: str,
@@ -985,9 +1011,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             self._check_pending_hold(state, fresh, time.time())
             if fresh.has_frost_hours:
                 # Its base temperature would be read off the wrong hours and written back.
-                raise ServiceValidationError(
-                    f"The plan holds frost hours below {fresh.floor} °C; change it in the Thermowatt app first"
-                )
+                raise ServiceValidationError(_frost_refusal(fresh))
             try:
                 new_plan = change(fresh)
             except SchedulePlanError as err:
@@ -1038,10 +1062,17 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         except ThermowattApiError as err:
             unclear = isinstance(err, ThermowattUncertainError)
             failure = HomeAssistantError(f"Thermowatt schedule request failed: {err}")
-            failure.event_open = wrote or unclear
+            failure.event_open = claimed and (wrote or unclear)
             raise failure from err
         except HomeAssistantError as err:
-            err.event_open = wrote or unclear
+            err.event_open = claimed and (wrote or unclear)
+            raise
+        except Exception as err:
+            # A bug: the event stays open only if something was claimed and could have gone out.
+            try:
+                err.event_open = claimed and (wrote or unclear)
+            except AttributeError:
+                pass
             raise
         finally:
             if claimed and not wrote and not unclear:

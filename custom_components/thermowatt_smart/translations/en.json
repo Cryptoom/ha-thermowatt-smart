@@ -150,6 +150,10 @@
       "title": "A held Thermowatt command was not sent",
       "description": "A command was held back by the command spacing and could not be sent when its time came: {kinds}. Reason: {reason}.\n\nThe heater was not changed. The display was put back to what the heater last reported. Check the heater and set it again if you still want the change. This notice clears itself when a later held command goes out, or when the integration is unloaded."
     },
+    "command_dropped_maybe_changed": {
+      "title": "A held Thermowatt command may have been partly sent",
+      "description": "A command was held back by the command spacing and could not be completed when its time came: {kinds}. Reason: {reason}.\n\nThe heater may have been changed: part of the command (for example a new hold temperature) may already have reached it, or the cloud did not answer clearly. The display was put back to what the heater last reported, which may be out of date. Read the heater's state and its schedule in the Thermowatt app, and set it again if you still want the change. This notice clears itself when a later held command goes out, or when the integration is unloaded."
+    },
     "quota_warn": {
       "title": "Thermowatt request count is getting high",
       "description": "{count} requests went to the Thermowatt cloud in the last 24 hours. The daily quota is limited (the vendor's limit is not published; it is shared with the app). At {soft} only the commands auto and off are still sent, at {hard} all commands stop and status polls pause. The count is shown by the **API requests (24 h)** sensor and includes every request this integration sent in the last 24 hours (the app's own requests are not visible to it). This notice clears itself when the count falls below {warn}."
