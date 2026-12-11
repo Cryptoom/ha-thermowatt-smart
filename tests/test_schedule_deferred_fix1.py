@@ -262,3 +262,33 @@ def test_the_readme_says_that_without_a_read_plan_the_check_comes_when_sending()
     text = (pathlib.Path(__file__).parent.parent / "README.md").read_text()
     assert "no plan has been read yet" in text
     assert "`pending`" in text
+
+
+# ------------------------------------------------------------------ delta review: fix 1 follow-ups
+
+
+def test_a_frost_refusal_at_the_call_names_the_plan_it_was_checked_against(integration, ha, clock):
+    cloud = routes({("GET", "/auto/raw-temperatures"): [ok(FROST_PLAN)]})
+    entity, cloud = make(integration, cloud, read_plan=True)
+    open_event(entity, clock)
+
+    with pytest.raises(Exception, match=r"frost hours.*against the plan read at \d\d:\d\d"):
+        run(entity.async_set_schedule(monday="06:00-08:00"))
+
+
+def test_a_programming_error_after_the_hold_request_left_keeps_the_event_open(integration, ha, clock):
+    entity, cloud = make(integration)
+    open_event(entity, clock)
+    run(entity.async_set_schedule(tcomfort=40))
+    real = entity.coordinator.client.set_tcomfort
+
+    def sent_then_broken(serial, value):
+        real(serial, value)
+        raise RuntimeError("bug after the request")
+
+    entity.coordinator.client.set_tcomfort = sent_then_broken
+    fire(ha, clock)
+
+    assert any(r.path == "/tcomfort" for r in cloud.requests)  # the request did go out
+    assert entity.coordinator._event_start == {SERIAL: START + SPACING}  # so the spacing is not handed back
+    assert issue(ha)["translation_key"] == "command_dropped_maybe_changed"

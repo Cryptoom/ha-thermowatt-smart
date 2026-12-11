@@ -473,13 +473,13 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             raise HomeAssistantError(refusal)
         state = self.schedules[serial]
         if (plan := state.plan) is not None:
+            read = f" (checked against the plan read at {self._local_clock(state.read_at)})" if state.read_at else ""
             if plan.has_frost_hours:
-                raise ServiceValidationError(_frost_refusal(plan))
+                raise ServiceValidationError(f"{_frost_refusal(plan)}{read}")
             low, high = limits_from_status((self.data or {}).get(serial))
             try:
                 apply_requests(plan, requests, low, high)
             except SchedulePlanError as err:
-                read = f" (checked against the plan read at {self._local_clock(state.read_at)})" if state.read_at else ""
                 raise ServiceValidationError(f"{err}{read}") from err
         self.async_defer_command(
             serial, "schedule", DeferredCommand("schedule", None, (), {}, schedule=requests), until
@@ -1068,9 +1068,11 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             err.event_open = claimed and (wrote or unclear)
             raise
         except Exception as err:
-            # A bug: the event stays open only if something was claimed and could have gone out.
+            # A bug: once the event is claimed a request may already have gone out, so keep it open.
+            if claimed:
+                unclear = True
             try:
-                err.event_open = claimed and (wrote or unclear)
+                err.event_open = claimed
             except AttributeError:
                 pass
             raise
