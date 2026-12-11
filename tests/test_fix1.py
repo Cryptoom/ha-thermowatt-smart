@@ -147,7 +147,8 @@ def test_a_command_issued_while_a_batch_is_sent_goes_out_after_it(integration, h
     assert sent(cloud) == ["POST /eco", "POST /manual", "POST /manual", "POST /auto"]
     assert coordinator.deferred_state(SERIAL) == ([], None)
     assert coordinator._event_start[SERIAL] == START + SPACING  # one event, no second one opened
-    assert not [t for t in ha.timers[timers_before:] if t["delay"] > 100]  # no second batch timer
+    fires = [t for t in ha.timers[timers_before:] if getattr(t["action"], "func", None) == coordinator._async_fire_deferred]
+    assert fires == []  # no second batch timer
 
 
 # ------------------------------------------------------------------ 5. a dropped held command rolls the display back
