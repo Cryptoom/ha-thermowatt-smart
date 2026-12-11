@@ -13,7 +13,9 @@ class DeferredCommand:
     """What the coordinator sends when the spacing of a heater's switching events has ended."""
 
     command: str  # the name the quota guard knows it by ("auto", "temperature", ...)
-    func: Callable
+    func: Callable | None  # None for a plan change: the coordinator writes the plan itself
     args: tuple
     changes: dict[str, str]  # what the entity shows meanwhile
     after_send: Callable[[], None] | None = None
+    # The set_schedule calls held so far (ScheduleRequest, in call order), merged into one plan write.
+    schedule: tuple | None = None

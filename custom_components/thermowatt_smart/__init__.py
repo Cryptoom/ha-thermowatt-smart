@@ -70,7 +70,9 @@ from .quota import LEVEL_HARD, LEVEL_OK, QuotaThresholds, command_refusal, thres
 from .schedule import (
     Plan,
     SchedulePlanError,
+    ScheduleRequest,
     ScheduleState,
+    apply_requests,
     limits_from_status,
     parse_plan,
     retry_delay,
@@ -444,6 +446,46 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 self._deferred_timers[serial] = timer
         self.async_update_listeners()
 
+    @callback
+    def async_defer_schedule(self, serial: str, request: ScheduleRequest, until: float) -> None:
+        """Hold a set_schedule call until `until`, merged with the ones already held.
+
+        The calls are kept in order and applied to the plan read at send time,
+        so a later call wins on the weekdays it gives and the others stay. What
+        can be refused now is refused now: the rate limit, the quota guard and,
+        against the plan last read, everything the plan itself would refuse.
+        """
+        if self.rate_limited:
+            raise HomeAssistantError(_RATE_LIMITED_WRITE)
+        held = self._deferred.get(serial, {}).get("schedule")
+        requests = (held.schedule if held is not None and held.schedule else ()) + (request,)
+        needed = 3 if any(r.tcomfort is not None for r in requests) else 2
+        if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
+            raise HomeAssistantError(refusal)
+        plan = self.schedules[serial].plan
+        if plan is not None and not plan.has_frost_hours:
+            low, high = limits_from_status((self.data or {}).get(serial))
+            try:
+                apply_requests(plan, requests, low, high)
+            except SchedulePlanError as err:
+                raise ServiceValidationError(str(err)) from err
+        self.async_defer_command(
+            serial, "schedule", DeferredCommand("schedule", None, (), {}, schedule=requests), until
+        )
+
+    async def _async_send_held_schedule(self, serial: str, requests: tuple[ScheduleRequest, ...]) -> bool:
+        """Write the merged plan change of the held set_schedule calls; True if a plan went out."""
+        low, high = limits_from_status((self.data or {}).get(serial))
+        hold = [r.tcomfort for r in requests if r.tcomfort is not None]
+        has_days = any(r.days for r in requests)
+        return await self.async_write_plan(
+            serial,
+            lambda plan: apply_requests(plan, requests, low, high),
+            tcomfort=hold[-1] if hold else None,
+            time_prg=None if has_days else "0",
+            deferred=True,
+        )
+
     async def _async_fire_deferred(self, serial: str, _now: object = None) -> None:
         """The spacing has ended: send what was held as one new event.
 
@@ -499,6 +541,16 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 dropped.append((kind, held))
                 reason = reason or "the cloud is rate limiting this account"
                 continue
+            if held.schedule is not None:
+                try:
+                    if await self._async_send_held_schedule(serial, held.schedule):
+                        sent.append(held)
+                except Exception as err:  # noqa: BLE001 - a held plan change that fails is dropped and shown, never swallowed
+                    dropped.append((kind, held))
+                    reason = str(err) if isinstance(err, HomeAssistantError) else f"it failed ({err!r})"
+                    # The heater may have switched even though the plan was not completed.
+                    unclear = unclear or bool(getattr(err, "event_open", not isinstance(err, HomeAssistantError)))
+                continue
             try:
                 refusal = await self.hass.async_add_executor_job(self.send_command, held.command, held.func, *held.args)
             except ThermowattRateLimitError as err:
@@ -525,7 +577,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 if held.after_send is not None:
                     held.after_send()
                 changes.update(held.changes)
-            self.async_expect_command(serial, changes)
+            if any(held.schedule is None for held in sent):
+                self.async_expect_command(serial, changes)  # a plan write has its own confirm read
         self._async_drop_held(serial, dropped, reason, sent=sent, notify=not self._closing)
         if sent:
             # What went out is what the heater has now: the base for what is held next.
@@ -869,6 +922,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         *,
         tcomfort: int | None = None,
         time_prg: str | None = None,
+        deferred: bool = False,
     ) -> bool:
         """Write a changed weekly plan; False if nothing needed to change.
 
@@ -879,13 +933,15 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         the soft lock. `tcomfort` is the app's way of changing the hold
         temperature: POST /tcomfort first, and `change` then moves the hours
         that held the old value. `time_prg` defaults to the local minute of
-        the week, like the app.
+        the week, like the app. `deferred`: the caller is the held batch of a
+        command spacing that has just ended, so the spacing is not checked.
+        A failure carries `event_open`: whether the heater may have switched.
         """
         state = self.schedules[serial]
         if self.rate_limited:
             raise HomeAssistantError(_RATE_LIMITED_WRITE)
         async with self._schedule_lock(serial):
-            return await self._write_plan_locked(serial, change, tcomfort, time_prg)
+            return await self._write_plan_locked(serial, change, tcomfort, time_prg, deferred)
 
     async def _write_plan_locked(
         self,
@@ -893,6 +949,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         change: Callable[[Plan], Plan],
         tcomfort: int | None,
         time_prg: str | None,
+        deferred: bool = False,
     ) -> bool:
         state = self.schedules[serial]
         if self.rate_limited:  # it may have started while this call waited for the lock
@@ -900,8 +957,9 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         needed = 3 if tcomfort is not None else 2
         if (refusal := self.command_refusal("schedule") or self._schedule_room_refusal(needed)) is not None:
             raise HomeAssistantError(refusal)
-        if (until := self.command_slot(serial)) is not None:
-            # A plan change is several requests; it is refused, not held back.
+        if not deferred and (until := self.command_slot(serial)) is not None:
+            # Only reached when a command opened an event while this call waited
+            # for the lock: the service holds a call that comes inside the spacing.
             allowed = dt_util.as_local(dt_util.utc_from_timestamp(until)).strftime("%H:%M")
             raise HomeAssistantError(
                 f"Thermowatt asks for no more than one switching event every "
@@ -979,7 +1037,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 raise
         except ThermowattApiError as err:
             unclear = isinstance(err, ThermowattUncertainError)
-            raise HomeAssistantError(f"Thermowatt schedule request failed: {err}") from err
+            failure = HomeAssistantError(f"Thermowatt schedule request failed: {err}")
+            failure.event_open = wrote or unclear
+            raise failure from err
+        except HomeAssistantError as err:
+            err.event_open = wrote or unclear
+            raise
         finally:
             if claimed and not wrote and not unclear:
                 self.release_event(serial, event_before)

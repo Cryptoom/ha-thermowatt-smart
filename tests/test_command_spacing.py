@@ -342,32 +342,19 @@ def test_a_rejected_first_command_does_not_open_an_event(integration, ha, clock)
     assert entity.coordinator.command_slot(SERIAL) is None
 
 
-def test_a_schedule_write_inside_the_spacing_is_refused_with_the_time_it_is_allowed(integration, ha, clock):
+def test_a_schedule_write_inside_the_spacing_is_held_and_goes_out_when_it_ends(integration, ha, clock):
     entity, cloud = make(integration)
     run(entity.async_set_operation_mode("eco"))
     clock(300)
     before = len(cloud.requests)
 
-    with pytest.raises(Exception, match=r"changed again from \d\d:\d\d\. Nothing was written"):
-        run(entity.async_set_schedule(monday="06:00-08:00"))
+    run(entity.async_set_schedule(monday="06:00-08:00"))  # held, not refused
 
     assert len(cloud.requests) == before  # not even the read
-    assert entity.coordinator.deferred_state(SERIAL) == ([], None)
-
-
-def test_the_refusal_names_the_end_of_the_spacing_in_local_time(integration, ha, clock):
-    entity, cloud = make(integration)
-    run(entity.async_set_operation_mode("eco"))
-    clock(300)
-
-    with pytest.raises(Exception) as caught:
-        run(entity.async_set_schedule(monday="06:00-08:00"))
-
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
-
-    expected = datetime.fromtimestamp(START + SPACING, timezone.utc).astimezone(ZoneInfo("Europe/Nicosia"))
-    assert expected.strftime("%H:%M") in str(caught.value)
+    assert entity.coordinator.deferred_state(SERIAL) == (["schedule"], START + SPACING)
+    clock(SPACING)
+    run(deferred_timer(ha)["action"](None))
+    assert "POST /auto/raw-temperatures" in sent(cloud)
 
 
 def test_a_schedule_write_in_the_group_window_goes_out_with_the_mode_change(integration, ha, clock):

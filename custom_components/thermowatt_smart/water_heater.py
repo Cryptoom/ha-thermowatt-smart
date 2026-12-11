@@ -34,6 +34,7 @@ from .schedule import (
     DAY_NAMES,
     HolidayError,
     SchedulePlanError,
+    ScheduleRequest,
     apply_changes,
     check_temperature,
     limits_from_status,
@@ -408,7 +409,8 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
         the others stay as the heater has them. `tcomfort` moves the
         temperature held outside the windows, as the app's Tcomfort does.
         Everything is checked before the first request; then the plan is read,
-        changed, checked again and written, and a confirm read follows.
+        changed, checked again and written, and a confirm read follows. Inside
+        the command spacing the call is held and written when it ends.
         """
         low, high = limits_from_status(self.status)
         try:
@@ -425,6 +427,15 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
                     check_temperature(value, name, low, high)
         except SchedulePlanError as err:
             raise ServiceValidationError(str(err)) from err
+
+        if (until := self.coordinator.command_slot(self._serial)) is not None:
+            # Inside the command spacing: held like mode, setpoint and holiday, merged with
+            # the schedule calls already held, and written when the spacing ends.
+            self.coordinator.async_defer_schedule(
+                self._serial, ScheduleRequest(days, window_temperature, tcomfort), until
+            )
+            self.async_write_ha_state()
+            return
 
         def change(plan):
             return apply_changes(plan, days, window_temperature, tcomfort, low, high)

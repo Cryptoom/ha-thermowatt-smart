@@ -416,6 +416,29 @@ def apply_changes(
     return Plan(tuple(tuple(row) for row in rows), plan.time_prg, plan.floor)
 
 
+@dataclass(frozen=True)
+class ScheduleRequest:
+    """One set_schedule call, as held back until the command spacing ends."""
+
+    days: dict[int, list[tuple[int, int]]]
+    window_temperature: int | None = None
+    tcomfort: int | None = None
+
+
+def apply_requests(
+    plan: Plan, requests: tuple[ScheduleRequest, ...], t_min: int = MIN_TEMP, t_max: int = MAX_TEMP
+) -> Plan:
+    """The plan after several held calls, applied one after another in the order they were made.
+
+    A weekday given again replaces the earlier windows, the other days stay,
+    and each call keeps its own window_temperature (it belongs to the days of
+    that call). Raises SchedulePlanError exactly where the call itself would.
+    """
+    for request in requests:
+        plan = apply_changes(plan, request.days, request.window_temperature, request.tcomfort, t_min, t_max)
+    return plan
+
+
 def in_comfort_window(plan: Plan, local_now: dt.datetime) -> bool:
     """True while the plan holds this hour above its base (hold) temperature."""
     return plan.days[local_now.weekday()][local_now.hour] > plan.base_temperature
