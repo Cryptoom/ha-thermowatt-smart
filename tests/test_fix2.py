@@ -306,3 +306,73 @@ def test_a_failed_plan_write_keeps_the_event_only_when_it_is_unclear(integration
         run(coordinator.async_write_plan(SERIAL, with_hour(12, 55)))
 
     assert (SERIAL in coordinator._event_start) is kept
+
+
+# ------------------------------------------------------------------ fix 2b: gaps found by the delta review
+
+
+def test_a_command_queued_during_a_batch_and_then_dropped_restores_the_value_that_went_out(integration, ha, clock):
+    entity, cloud = make(integration, routes({("POST", "/auto"): [limit()]}), command_spacing_minutes=15)
+    c = entity.coordinator
+    run(entity.async_set_operation_mode("eco"))
+    clock(300)
+    run(entity.async_set_operation_mode("manual"))
+    manual_cmd = entity.status["Cmd"]
+    clock(900)
+    state = {"n": 0}
+
+    async def exec_job(func, *args):
+        state["n"] += 1
+        if state["n"] == 1:
+            await entity.async_set_operation_mode("auto")  # queued while the batch is in flight
+        return func(*args)
+
+    c.hass.async_add_executor_job = exec_job
+    entity.hass.async_add_executor_job = exec_job
+    run(last_fire(ha, c)["action"](None))
+
+    assert sent(cloud) == ["POST /eco", "POST /manual", "POST /auto"]
+    assert entity.status["Cmd"] == manual_cmd  # the heater is in manual: the queued auto never went out
+    assert c._held_base == {}
+
+
+def test_a_partly_dropped_batch_keeps_the_dropped_notice(integration, ha, clock):
+    entity, cloud = make(integration, routes({("POST", "/manual"): [ok(), limit()]}))
+    run(entity.async_set_operation_mode("eco"))
+    clock(300)
+    run(entity.async_set_operation_mode("manual"))
+    run(entity.async_set_temperature(temperature=65))
+    clock(SPACING)
+
+    run(deferred_timer(ha)["action"](None))
+
+    assert sent(cloud) == ["POST /eco", "POST /manual", "POST /manual"]  # the mode went out, the setpoint was refused
+    assert any("command_dropped" in key for key in ha.issues)
+
+
+def api_error_name(integration, reply, call):
+    cloud = routes({("POST", "/eco"): [reply], ("GET", "/status"): [reply]})
+    coordinator, client = build(integration, cloud)
+    with pytest.raises(Exception) as caught:
+        call(client)
+    return type(caught.value).__name__
+
+
+def test_an_unreadable_reply_is_an_unclear_error(integration, ha):
+    name = api_error_name(integration, Reply(200, None), lambda client: client.get_status(SERIAL))
+
+    assert name == "ThermowattUncertainError"
+
+
+@pytest.mark.parametrize("code", [301, 302])
+def test_a_redirect_is_an_unclear_error(integration, ha, code):
+    name = api_error_name(integration, Reply(code, {}), lambda client: client.set_mode(SERIAL, "eco"))
+
+    assert name == "ThermowattUncertainError"
+
+
+@pytest.mark.parametrize("code", [400, 404])
+def test_a_4xx_reply_is_a_clear_rejection(integration, ha, code):
+    name = api_error_name(integration, Reply(code, {}), lambda client: client.set_mode(SERIAL, "eco"))
+
+    assert name == "ThermowattApiError"
