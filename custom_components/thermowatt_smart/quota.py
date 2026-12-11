@@ -14,6 +14,9 @@ from .const import (
     DEFAULT_QUOTA_HARD,
     DEFAULT_QUOTA_SOFT,
     DEFAULT_QUOTA_WARN,
+    LEGACY_QUOTA_HARD,
+    LEGACY_QUOTA_SOFT,
+    LEGACY_QUOTA_WARN,
     MIN_QUOTA_HARD,
 )
 
@@ -60,13 +63,23 @@ def _whole(value: Any) -> Any:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def new_entry_options() -> dict[str, int]:
+    """The thresholds a new entry is created with (stored, so they stay what the user saw)."""
+    return {CONF_QUOTA_WARN: DEFAULT_QUOTA_WARN, CONF_QUOTA_SOFT: DEFAULT_QUOTA_SOFT, CONF_QUOTA_HARD: DEFAULT_QUOTA_HARD}
+
+
 def thresholds_from_options(options: Any) -> QuotaThresholds:
-    """The saved thresholds, or the defaults if they are missing or inconsistent."""
+    """The saved thresholds; the numbers older entries ran with if none are saved or they are inconsistent.
+
+    The new defaults only apply to entries created with them (see
+    new_entry_options): an entry from before 0.11.0 never stored its numbers
+    and must not end up at a hard lock because the defaults were lowered.
+    """
     warn, soft, hard = (
         _whole(options.get(key)) for key in (CONF_QUOTA_WARN, CONF_QUOTA_SOFT, CONF_QUOTA_HARD)
     )
     if not thresholds_valid(warn, soft, hard):
-        return QuotaThresholds()
+        return QuotaThresholds(LEGACY_QUOTA_WARN, LEGACY_QUOTA_SOFT, LEGACY_QUOTA_HARD)
     return QuotaThresholds(warn, soft, hard)
 
 

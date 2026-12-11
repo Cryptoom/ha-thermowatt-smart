@@ -52,6 +52,12 @@ CONF_QUOTA_HARD: Final = "quota_hard"
 DEFAULT_QUOTA_WARN: Final = 200
 DEFAULT_QUOTA_SOFT: Final = 230
 DEFAULT_QUOTA_HARD: Final = 250
+# What an entry that never stored its own numbers (made before 0.11.0) keeps
+# using: the numbers it had been running with. Only new entries start on the
+# defaults above, so an update never locks an existing install by surprise.
+LEGACY_QUOTA_WARN: Final = 370
+LEGACY_QUOTA_SOFT: Final = 390
+LEGACY_QUOTA_HARD: Final = 400
 # The hard limit can't be set lower than this. The hourly status probe and the
 # reserve for a poll need room under it; with a tiny limit the log would stay
 # above it for good and polling would never resume.

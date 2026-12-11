@@ -84,6 +84,7 @@ _RATE_LIMITED_WRITE = (
     "until a status poll succeeds again. Try later or use the app."
 )
 QUOTA_ISSUE = "quota"
+COMMAND_DROPPED_ISSUE = "command_dropped"
 STORAGE_VERSION = 1
 # Besides the request log the store keeps, per heater serial, when the last
 # switching event started and the last weekly plan written but not yet seen back.
@@ -235,6 +236,12 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         self._deferred: dict[str, dict[str, DeferredCommand]] = {}
         self._deferred_until: dict[str, float] = {}
         self._deferred_timers: dict[str, object] = {}
+        # Heaters whose held batch is being sent right now: a command that comes
+        # in meanwhile queues behind it (see _async_fire_deferred).
+        self._firing: set[str] = set()
+        # What the heater itself last showed for the values held commands changed,
+        # so a held command that is dropped can put the display back.
+        self._held_base: dict[str, dict[str, str | None]] = {}
         # When a poll may go out again after the cloud refused requests.
         self._cloud_next_poll: float | None = None
         # Save the request log (debounced) after every request, so a restart
@@ -283,6 +290,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     def async_clear_issue(self) -> None:
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id)
         ir.async_delete_issue(self.hass, DOMAIN, self._quota_issue_id)
+        ir.async_delete_issue(self.hass, DOMAIN, self._dropped_issue_id)
         self._quota_level_shown = LEVEL_OK
 
     # ------------------------------------------------------------------ request log
@@ -315,8 +323,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             if callable(cancel):
                 cancel()
         self._deferred_timers.clear()
-        self._deferred.clear()
+        held, self._deferred = self._deferred, {}
         self._deferred_until.clear()
+        for serial, batch in held.items():
+            self._async_drop_held(serial, list(batch.items()), "Home Assistant reloaded or stopped the integration", notify=False)
         await super().async_shutdown()
         if self._store is not None:
             await self._store.async_save(self.export_state())
@@ -379,6 +389,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         if start is None:
             return None
         allowed = start + self.command_spacing
+        if serial in self._firing:
+            return now  # a held batch is going out: queue behind it, in request order
         if serial in self._deferred:
             return max(allowed, now)
         elapsed = now - start
@@ -409,40 +421,86 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     @callback
     def async_defer_command(self, serial: str, kind: str, command: DeferredCommand, until: float) -> None:
-        """Hold a write command until `until`; a later one of the same kind replaces it."""
+        """Hold a write command until `until`; a later one of the same kind replaces it.
+
+        Call this before the held values are shown: what the heater shows now is
+        remembered, so a dropped command can put it back.
+        """
+        reading = (self.data or {}).get(serial) or {}
+        base = self._held_base.setdefault(serial, {})
+        for key in command.changes:
+            base.setdefault(key, reading.get(key))
         batch = self._deferred.setdefault(serial, {})
         batch.pop(kind, None)
         batch[kind] = command
         self._deferred_until[serial] = until
-        if serial not in self._deferred_timers:
+        # While this heater's batch is going out, the queue is sent right after it.
+        if serial not in self._deferred_timers and serial not in self._firing:
             timer = self._call_later(max(until - time.time(), 0), functools.partial(self._async_fire_deferred, serial))
             if timer is not None:
                 self._deferred_timers[serial] = timer
         self.async_update_listeners()
 
     async def _async_fire_deferred(self, serial: str, _now: object = None) -> None:
-        """The spacing has ended: send what was held as one new event."""
+        """The spacing has ended: send what was held as one new event.
+
+        Commands that arrive while it is being sent are queued and go out right
+        after it, in the same event and in the order they were requested, so
+        the last request of the user is the last one the heater sees.
+        """
         self._deferred_timers.pop(serial, None)
-        self._deferred_until.pop(serial, None)
-        batch = self._deferred.pop(serial, None)
-        if self._closing or not batch:
+        until = self._deferred_until.get(serial)
+        if self._closing or not self._deferred.get(serial):
+            return
+        if until is not None and time.time() < until - 1:
+            # The wall clock stepped back after the timer was set: not yet.
+            timer = self._call_later(until - time.time(), functools.partial(self._async_fire_deferred, serial))
+            if timer is not None:
+                self._deferred_timers[serial] = timer
             return
         previous = self._event_start.get(serial)
         self._event_start[serial] = time.time()
+        self._firing.add(serial)
+        went_out = False
+        try:
+            while not self._closing and (batch := self._deferred.pop(serial, None)):
+                self._deferred_until.pop(serial, None)
+                went_out = await self._async_send_batch(serial, batch) or went_out
+        finally:
+            self._firing.discard(serial)
+        if went_out:
+            self._async_schedule_save()
+        else:
+            self.release_event(serial, previous)
+        self.async_update_listeners()
+
+    async def _async_send_batch(self, serial: str, batch: dict[str, DeferredCommand]) -> bool:
+        """Send one held batch; True if at least one command went out. What did not is dropped and shown as dropped."""
         sent: list[DeferredCommand] = []
+        dropped: list[tuple[str, DeferredCommand]] = []
+        reason = ""
         for kind, held in batch.items():
             if self.rate_limited:
-                _LOGGER.warning("Held Thermowatt command %s dropped: the cloud is rate limiting", kind)
-                break
+                dropped.append((kind, held))
+                reason = reason or "the cloud is rate limiting this account"
+                continue
             try:
                 refusal = await self.hass.async_add_executor_job(self.send_command, held.command, held.func, *held.args)
+            except ThermowattRateLimitError as err:
+                if not self.rate_limited:
+                    self.async_cloud_refused(err)
+                dropped.append((kind, held))
+                reason = f"the cloud refused it ({err})"
+                continue
             except ThermowattApiError as err:
-                _LOGGER.warning("Held Thermowatt command %s failed and is dropped: %s", kind, err)
+                dropped.append((kind, held))
+                reason = f"it failed ({err})"
                 continue
             finally:
                 self.async_update_quota_state()
             if refusal is not None:
-                _LOGGER.warning("Held Thermowatt command %s dropped: %s", kind, refusal)
+                dropped.append((kind, held))
+                reason = refusal
                 continue
             sent.append(held)
         if sent:
@@ -452,9 +510,68 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                     held.after_send()
                 changes.update(held.changes)
             self.async_expect_command(serial, changes)
-            self._async_schedule_save()
-        else:
-            self.release_event(serial, previous)
+        self._async_drop_held(serial, dropped, reason, sent=sent)
+        if sent and not dropped:
+            ir.async_delete_issue(self.hass, DOMAIN, self._dropped_issue_id)
+        return bool(sent)
+
+    @property
+    def _dropped_issue_id(self) -> str:
+        return f"{COMMAND_DROPPED_ISSUE}_{self.config_entry.entry_id}"
+
+    @callback
+    def _async_drop_held(
+        self,
+        serial: str,
+        dropped: list[tuple[str, DeferredCommand]],
+        reason: str,
+        *,
+        sent: list[DeferredCommand] | None = None,
+        notify: bool = True,
+    ) -> None:
+        """Held commands that will never go out: put the display back to what the heater showed, and say so.
+
+        Without this the heater would keep showing the dropped values until the
+        next poll. A command of the same batch that did go out keeps its values.
+        """
+        if not dropped:
+            return
+        kinds = ", ".join(kind for kind, _ in dropped)
+        _LOGGER.warning("Held Thermowatt command(s) dropped and not sent (%s): %s", kinds, reason)
+        base = self._held_base.get(serial, {})
+        restore: dict[str, str | None] = {}
+        for _, held in dropped:
+            for key in held.changes:
+                restore[key] = base.get(key)
+        for held in sent or ():
+            for key, value in held.changes.items():
+                if key in restore:
+                    restore[key] = value
+        # Values a later held command still wants keep that command's value.
+        for held in (self._deferred.get(serial) or {}).values():
+            for key, value in held.changes.items():
+                if key in restore:
+                    restore[key] = value
+        reading = (self.data or {}).get(serial)
+        if reading is not None:
+            for key, value in restore.items():
+                if value is None:
+                    reading.pop(key, None)
+                else:
+                    reading[key] = value
+        if serial not in self._deferred:
+            self._held_base.pop(serial, None)
+        if notify:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self._dropped_issue_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=COMMAND_DROPPED_ISSUE,
+                translation_placeholders={"kinds": kinds, "reason": reason},
+            )
         self.async_update_listeners()
 
     # ------------------------------------------------------------------ request quota
@@ -522,8 +639,16 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         with self._command_lock:
             if (refusal := self.command_refusal(command)) is not None:
                 return refusal
-            func(*args)
+            try:
+                func(*args)
+            except ThermowattRateLimitError as err:
+                self._cloud_refused_from_thread(err)
+                raise
         return None
+
+    def _cloud_refused_from_thread(self, err: ThermowattRateLimitError) -> None:
+        """A request of a worker thread was refused by the cloud: lock like a poll does, on the event loop."""
+        self.hass.loop.call_soon_threadsafe(self.async_cloud_refused, err)
 
     def _planned_requests(self) -> int:
         """What one poll may spend: a status per heater, plus one token renewal."""
@@ -595,7 +720,11 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         with self._command_lock:
             if (refusal := self.command_refusal(command)) is not None:
                 return refusal, None
-            return None, func(*args)
+            try:
+                return None, func(*args)
+            except ThermowattRateLimitError as err:
+                self._cloud_refused_from_thread(err)
+                raise
 
     def _schedule_room_refusal(self, needed: int) -> str | None:
         """Why a change that takes `needed` requests may not start now, or None.
@@ -947,6 +1076,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             reading = readings.get(serial)
             if reading is None or serial in offline:
                 continue
+            base = self._held_base.setdefault(serial, {})
+            for held in batch.values():
+                for key in held.changes:
+                    base[key] = reading.get(key)  # what the heater itself reports now
             for held in batch.values():
                 reading.update(held.changes)
 
@@ -979,6 +1112,23 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 offline.add(serial)
         return readings, offline
 
+    @callback
+    def async_cloud_refused(self, err: ThermowattRateLimitError) -> None:
+        """The cloud refused a request (any kind): nothing more goes out until the next scheduled poll.
+
+        One place for every path, so a command, a plan request and a poll lock
+        the account the same way.
+        """
+        if err.daily and not self.rate_limited:
+            _LOGGER.warning(
+                "Thermowatt daily request limit reached; checking hourly until it resets. "
+                "If this repeats, raise the poll interval under Configure."
+            )
+        self.rate_limited = True
+        self._back_off(err.retry_after, quota=err.daily)
+        self._cloud_next_poll = time.time() + self.update_interval.total_seconds()
+        self._async_rate_limit_issue(err)
+
     def _back_off(self, retry_after: float | None, quota: bool = False) -> None:
         if quota:
             # Daily quota exhausted: the reset time is unknown, so check hourly
@@ -989,7 +1139,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 self._base_interval,
             )
             return
-        current = self.update_interval or self._base_interval
+        # A lock pause can be shorter than the base interval; a retry never is.
+        current = max(self.update_interval or self._base_interval, self._base_interval)
         wanted = max(current * 2, timedelta(seconds=retry_after or 0))
         ceiling = max(timedelta(seconds=MAX_BACKOFF_INTERVAL), self._base_interval)
         self.update_interval = min(wanted, ceiling)
@@ -1024,15 +1175,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             # retry a password login automatically.
             raise ConfigEntryAuthFailed(str(err)) from err
         except ThermowattRateLimitError as err:
-            if err.daily and not self.rate_limited:
-                _LOGGER.warning(
-                    "Thermowatt daily request limit reached; checking hourly until it resets. "
-                    "If this repeats, raise the poll interval under Configure."
-                )
-            self.rate_limited = True
-            self._back_off(err.retry_after, quota=err.daily)
-            self._cloud_next_poll = time.time() + self.update_interval.total_seconds()
-            self._async_rate_limit_issue(err)
+            self.async_cloud_refused(err)
             raise UpdateFailed(f"{err}; backing off to {self.update_interval}") from err
         except ThermowattApiError as err:
             self._back_off(None)

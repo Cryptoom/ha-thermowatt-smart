@@ -28,10 +28,10 @@ def test_a_saved_entry_keeps_its_own_numbers(quota):
     assert (kept.warn, kept.soft, kept.hard) == (370, 390, 400)
 
 
-def test_an_entry_without_numbers_gets_the_new_defaults(quota):
+def test_an_entry_without_numbers_keeps_the_numbers_it_ran_on(quota):
     got = quota.thresholds_from_options({})
 
-    assert (got.warn, got.soft, got.hard) == (200, 230, 250)
+    assert (got.warn, got.soft, got.hard) == (370, 390, 400)
 
 
 # ------------------------------------------------------------------ the cloud's lock comes first

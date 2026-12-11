@@ -34,9 +34,6 @@ from .const import (
     DEFAULT_ELEMENT_KW,
     DEFAULT_HOLIDAY_DAYS,
     DEFAULT_POLL_INTERVAL,
-    DEFAULT_QUOTA_HARD,
-    DEFAULT_QUOTA_SOFT,
-    DEFAULT_QUOTA_WARN,
     DOMAIN,
     MAX_HOLIDAY_DAYS,
     MAX_POLL_INTERVAL,
@@ -45,7 +42,7 @@ from .const import (
     MIN_QUOTA_HARD,
     MIN_TEMP,
 )
-from .quota import thresholds_valid
+from .quota import new_entry_options, thresholds_from_options, thresholds_valid
 
 # Masked input, so the password isn't shown while it is typed.
 _PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
@@ -165,7 +162,7 @@ class ThermowattConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry_data = {CONF_EMAIL: email, CONF_APP_VERSION: user_input[CONF_APP_VERSION]}
         entry_data[CONF_DEVICE_UUID] = install_id
         entry_data.update(tokens)
-        return self.async_create_entry(title=email, data=entry_data)
+        return self.async_create_entry(title=email, data=entry_data, options=new_entry_options())
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]):
         """Triggered when the session can't be refreshed or the account is rate limited."""
@@ -317,6 +314,7 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
         shown_cap = None if cap is None else {"suggested_value": cap}
         count = vol.All(vol.Coerce(int), vol.Range(min=1))
         hard_count = vol.All(vol.Coerce(int), vol.Range(min=MIN_QUOTA_HARD))
+        in_force = thresholds_from_options(current)
         form = vol.Schema({
             vol.Required(CONF_ELEMENT_KW, default=element_kw): vol.Coerce(float),
             vol.Required(CONF_POLL_INTERVAL, default=interval): vol.All(vol.Coerce(int), interval_range),
@@ -331,8 +329,9 @@ class ThermowattOptionsFlow(config_entries.OptionsFlow):
             vol.Required(CONF_HOLIDAY_DAYS, default=holiday_days): vol.All(
                 vol.Coerce(int), vol.Range(min=MIN_HOLIDAY_DAYS, max=MAX_HOLIDAY_DAYS)
             ),
-            vol.Required(CONF_QUOTA_WARN, default=current.get(CONF_QUOTA_WARN, DEFAULT_QUOTA_WARN)): count,
-            vol.Required(CONF_QUOTA_SOFT, default=current.get(CONF_QUOTA_SOFT, DEFAULT_QUOTA_SOFT)): count,
-            vol.Required(CONF_QUOTA_HARD, default=current.get(CONF_QUOTA_HARD, DEFAULT_QUOTA_HARD)): hard_count,
+            # What is in force now: an older entry that never saved its numbers shows the ones it runs on.
+            vol.Required(CONF_QUOTA_WARN, default=in_force.warn): count,
+            vol.Required(CONF_QUOTA_SOFT, default=in_force.soft): count,
+            vol.Required(CONF_QUOTA_HARD, default=in_force.hard): hard_count,
         })
         return self.async_show_form(step_id="init", data_schema=form, errors=errors)

@@ -44,9 +44,9 @@ def test_options_set_the_thresholds(quota):
         {"quota_warn": 370},  # partial
     ],
 )
-def test_unusable_option_values_fall_back_to_the_defaults(quota, options):
+def test_unusable_option_values_fall_back_to_the_numbers_old_entries_ran_with(quota, options):
     got = quota.thresholds_from_options(options)
-    assert (got.warn, got.soft, got.hard) == (200, 230, 250)
+    assert (got.warn, got.soft, got.hard) == (370, 390, 400)
 
 
 def test_soft_may_equal_hard(quota):
@@ -232,10 +232,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_the_form_offers_the_quota_thresholds_with_their_defaults(config_flow):
+def test_the_form_offers_the_numbers_an_entry_without_saved_ones_runs_on(config_flow):
     form = run(options_flow(config_flow).async_step_init(None))
     filled_in = form["data_schema"]({"element_kw": 3.6, "poll_interval": 600})
-    assert (filled_in["quota_warn"], filled_in["quota_soft"], filled_in["quota_hard"]) == (200, 230, 250)
+    assert (filled_in["quota_warn"], filled_in["quota_soft"], filled_in["quota_hard"]) == (370, 390, 400)
 
 
 def test_the_form_starts_from_the_saved_thresholds(config_flow):

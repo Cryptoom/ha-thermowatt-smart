@@ -284,7 +284,7 @@ def test_the_quota_guard_still_applies_when_the_held_command_goes_out(integratio
 
     posts = sent(cloud)
     assert "POST /holiday" not in posts
-    assert any("Held Thermowatt command holiday dropped" in r.getMessage() for r in caplog.records)
+    assert any("dropped and not sent" in r.getMessage() and "holiday" in r.getMessage() for r in caplog.records)
     assert ("POST /auto" in posts) == (filled < 250)  # auto still goes through the soft lock, not the hard one
 
 

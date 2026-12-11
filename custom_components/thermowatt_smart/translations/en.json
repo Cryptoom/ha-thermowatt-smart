@@ -144,11 +144,15 @@
   "issues": {
     "rate_limited": {
       "title": "Thermowatt is limiting requests for this account",
-      "description": "The Thermowatt cloud refused requests because the daily request quota is used up (about 400 a day, shared with the app). Readings are paused and Home Assistant checks again {retry}; commands are refused until then. This notice clears itself when readings resume.\n\nIf it keeps happening, raise the poll interval under the integration's **Configure** (currently {interval} s) and close the app when you're not using it. The **API requests (24 h)** sensor shows how many requests Home Assistant sent."
+      "description": "The Thermowatt cloud refused requests because the daily request quota is used up (the vendor's limit is not published and is shared with the app). Readings are paused and Home Assistant checks again {retry}; commands are refused until then. This notice clears itself when readings resume.\n\nIf it keeps happening, raise the poll interval under the integration's **Configure** (currently {interval} s) and close the app when you're not using it. The **API requests (24 h)** sensor shows how many requests Home Assistant sent."
+    },
+    "command_dropped": {
+      "title": "A held Thermowatt command was not sent",
+      "description": "A command was held back by the command spacing and could not be sent when its time came: {kinds}. Reason: {reason}.\n\nThe heater was not changed. The display was put back to what the heater last reported. Check the heater and set it again if you still want the change. This notice clears itself when a later held command goes out, or when the integration is unloaded."
     },
     "quota_warn": {
       "title": "Thermowatt request count is getting high",
-      "description": "{count} requests went to the Thermowatt cloud in the last 24 hours. The daily quota is limited (about 400, shared with the app). At {soft} only the commands auto and off are still sent, at {hard} all commands stop and status polls pause. The count is shown by the **API requests (24 h)** sensor and includes every request this integration sent in the last 24 hours (the app's own requests are not visible to it). This notice clears itself when the count falls below {warn}."
+      "description": "{count} requests went to the Thermowatt cloud in the last 24 hours. The daily quota is limited (the vendor's limit is not published; it is shared with the app). At {soft} only the commands auto and off are still sent, at {hard} all commands stop and status polls pause. The count is shown by the **API requests (24 h)** sensor and includes every request this integration sent in the last 24 hours (the app's own requests are not visible to it). This notice clears itself when the count falls below {warn}."
     },
     "quota_soft": {
       "title": "Thermowatt commands are limited (soft lock)",
