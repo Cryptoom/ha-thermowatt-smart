@@ -29,6 +29,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import (
     ThermowattApiError,
+    ThermowattUncertainError,
     ThermowattAuthError,
     ThermowattClient,
     ThermowattDeviceOfflineError,
@@ -427,6 +428,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         remembered, so a dropped command can put it back.
         """
         reading = (self.data or {}).get(serial) or {}
+        if serial not in self._deferred and serial not in self._firing:
+            self._held_base[serial] = {}  # nothing held, nothing in flight: start from what is shown now
         base = self._held_base.setdefault(serial, {})
         for key in command.changes:
             base.setdefault(key, reading.get(key))
@@ -461,25 +464,37 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         previous = self._event_start.get(serial)
         self._event_start[serial] = time.time()
         self._firing.add(serial)
-        went_out = False
+        went_out = unclear = False
         try:
             while not self._closing and (batch := self._deferred.pop(serial, None)):
                 self._deferred_until.pop(serial, None)
-                went_out = await self._async_send_batch(serial, batch) or went_out
+                batch_out, batch_unclear = await self._async_send_batch(serial, batch)
+                went_out, unclear = went_out or batch_out, unclear or batch_unclear
         finally:
             self._firing.discard(serial)
-        if went_out:
+        if serial not in self._deferred:
+            self._held_base.pop(serial, None)  # nothing held any more: the next hold starts fresh
+        if went_out or unclear:
+            # An unclear failure may still have switched the heater: the event stays open.
             self._async_schedule_save()
         else:
             self.release_event(serial, previous)
         self.async_update_listeners()
 
-    async def _async_send_batch(self, serial: str, batch: dict[str, DeferredCommand]) -> bool:
-        """Send one held batch; True if at least one command went out. What did not is dropped and shown as dropped."""
+    async def _async_send_batch(self, serial: str, batch: dict[str, DeferredCommand]) -> tuple[bool, bool]:
+        """Send one held batch: (a command went out, a failure left it unclear whether one did).
+
+        What did not go out is dropped and shown as dropped, except after an unload: then it is dropped silently.
+        """
         sent: list[DeferredCommand] = []
         dropped: list[tuple[str, DeferredCommand]] = []
         reason = ""
+        unclear = False
         for kind, held in batch.items():
+            if self._closing:
+                dropped.append((kind, held))
+                reason = reason or "Home Assistant reloaded or stopped the integration"
+                continue
             if self.rate_limited:
                 dropped.append((kind, held))
                 reason = reason or "the cloud is rate limiting this account"
@@ -495,6 +510,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             except ThermowattApiError as err:
                 dropped.append((kind, held))
                 reason = f"it failed ({err})"
+                unclear = unclear or isinstance(err, ThermowattUncertainError)
                 continue
             finally:
                 self.async_update_quota_state()
@@ -510,10 +526,23 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                     held.after_send()
                 changes.update(held.changes)
             self.async_expect_command(serial, changes)
-        self._async_drop_held(serial, dropped, reason, sent=sent)
-        if sent and not dropped:
-            ir.async_delete_issue(self.hass, DOMAIN, self._dropped_issue_id)
-        return bool(sent)
+        self._async_drop_held(serial, dropped, reason, sent=sent, notify=not self._closing)
+        if sent:
+            # What went out is what the heater has now: the base for what is held next.
+            base = self._held_base.get(serial)
+            if base is not None:
+                for held in sent:
+                    for key, value in held.changes.items():
+                        if key in base:
+                            base[key] = value
+            if not dropped:
+                self.async_dropped_notice_clear()
+        return bool(sent), unclear
+
+    @callback
+    def async_dropped_notice_clear(self) -> None:
+        """A command went out or a poll succeeded: the notice about a dropped held command is done."""
+        ir.async_delete_issue(self.hass, DOMAIN, self._dropped_issue_id)
 
     @property
     def _dropped_issue_id(self) -> str:
@@ -648,6 +677,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     def _cloud_refused_from_thread(self, err: ThermowattRateLimitError) -> None:
         """A request of a worker thread was refused by the cloud: lock like a poll does, on the event loop."""
+        if self._closing:
+            return  # unloaded meanwhile: no lock, no notice
         self.hass.loop.call_soon_threadsafe(self.async_cloud_refused, err)
 
     def _planned_requests(self) -> int:
@@ -880,7 +911,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 f"changed again from {allowed}. Nothing was written."
             )
         event_before: float | None = None
-        claimed = wrote = False
+        claimed = wrote = unclear = False
         try:
             refusal, raw = await self.hass.async_add_executor_job(
                 self._guarded, "schedule", self.client.get_schedule, serial
@@ -949,9 +980,10 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                     raise HomeAssistantError(f"{err}. Nothing was written.") from err
                 raise
         except ThermowattApiError as err:
+            unclear = isinstance(err, ThermowattUncertainError)
             raise HomeAssistantError(f"Thermowatt schedule request failed: {err}") from err
         finally:
-            if claimed and not wrote:
+            if claimed and not wrote and not unclear:
                 self.release_event(serial, event_before)
             self.async_update_quota_state()
         written = Plan(new_plan.days, payload["Time_prg"], new_plan.floor)
@@ -1119,6 +1151,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         One place for every path, so a command, a plan request and a poll lock
         the account the same way.
         """
+        if self._closing:
+            return
         if err.daily and not self.rate_limited:
             _LOGGER.warning(
                 "Thermowatt daily request limit reached; checking hourly until it resets. "
@@ -1195,6 +1229,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
             self._async_rate_limit_issue(None)
         self.rate_limited = False
         self._cloud_next_poll = None
+        self.async_dropped_notice_clear()
         if probe and (pause := self._hard_lock_pause()) is not None:
             _LOGGER.info(
                 "Thermowatt answered a status probe while the local request count is at "
@@ -1202,7 +1237,8 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
                 "Polling stays paused until the local count drops.",
                 self.quota_sent(),
             )
-            self.update_interval = timedelta(seconds=pause)
+            # A real read just went out: the next full poll is no sooner than the base interval.
+            self.update_interval = timedelta(seconds=max(pause, self._base_interval.total_seconds()))
             return data
         normal = self.normal_interval()
         if self.update_interval != normal:

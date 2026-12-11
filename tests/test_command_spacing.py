@@ -329,10 +329,10 @@ def test_the_guard_still_refuses_at_request_time(integration, ha, clock):
 # ------------------------------------------------------------------ failures and the schedule
 
 
-def test_a_failed_first_command_does_not_open_an_event(integration, ha, clock):
+def test_a_rejected_first_command_does_not_open_an_event(integration, ha, clock):
     from test_api_refresh import Reply
 
-    entity, cloud = make(integration, routes({("POST", "/eco"): [Reply(500)]}))
+    entity, cloud = make(integration, routes({("POST", "/eco"): [Reply(404)]}))
 
     with pytest.raises(Exception):
         run(entity.async_set_operation_mode("eco"))

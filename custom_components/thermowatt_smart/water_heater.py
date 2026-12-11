@@ -18,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import ThermowattCoordinator
-from .api import ThermowattApiError
+from .api import ThermowattApiError, ThermowattUncertainError
 from .commands import DeferredCommand
 from .const import (
     CMD_FAMILIES,
@@ -265,7 +265,7 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             self._async_show_deferred(changes)
             return False
         event_before = self.coordinator.claim_event(self._serial)
-        sent = False
+        sent = unclear = False
         try:
             # Checked once more in the worker, under a lock, right before the
             # request: a parallel command may have used the last free one.
@@ -274,14 +274,17 @@ class ThermowattWaterHeater(*_COMPAT_BASES, ThermowattEntity, WaterHeaterEntity)
             )
             sent = refusal is None
         except ThermowattApiError as err:
+            # No answer, a 5xx or an unreadable reply: the heater may have switched, so the event stays open.
+            unclear = isinstance(err, ThermowattUncertainError)
             raise HomeAssistantError(f"Thermowatt command failed: {err}") from err
         finally:
-            if not sent:
+            if not sent and not unclear:
                 self.coordinator.release_event(self._serial, event_before)
             # The command spent a request, maybe the one that crosses a limit.
             self.coordinator.async_update_quota_state()
         if refusal is not None:
             raise HomeAssistantError(refusal)
+        self.coordinator.async_dropped_notice_clear()
         if after_send is not None:
             after_send()
         if changes:

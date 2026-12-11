@@ -102,6 +102,13 @@ class ThermowattApiError(Exception):
     """The cloud refused a request, answered with an error, or couldn't be reached."""
 
 
+class ThermowattUncertainError(ThermowattApiError):
+    """The request may have reached the heater and taken effect: no answer (network, timeout), a 5xx, or an unreadable reply.
+
+    Every other error means the cloud clearly did nothing with the request.
+    """
+
+
 class ThermowattAuthError(ThermowattApiError):
     """Credentials/tokens rejected. Polling must stop until the user re-authenticates."""
 
@@ -315,7 +322,7 @@ class ThermowattClient:
         try:
             return self.session.request(method, url, headers=headers, verify=True, timeout=_TIMEOUT, **kwargs)
         except requests.RequestException as err:
-            raise ThermowattApiError(f"Network error calling {url}: {err}") from err
+            raise ThermowattUncertainError(f"Network error calling {url}: {err}") from err
 
     @staticmethod
     def _parse_tokens(resp: requests.Response) -> tuple[str, str]:
@@ -438,7 +445,10 @@ class ThermowattClient:
         if resp.status_code == 429:
             raise ThermowattRateLimitError(f"{method} {endpoint} rate limited (HTTP 429)", _retry_after(resp))
         if resp.status_code != 200:
-            raise ThermowattApiError(f"{method} {endpoint} failed: HTTP {resp.status_code}")
+            message = f"{method} {endpoint} failed: HTTP {resp.status_code}"
+            if 400 <= resp.status_code < 500:
+                raise ThermowattApiError(message)  # a clear rejection
+            raise ThermowattUncertainError(message)
         if error := _body_error(resp):
             if _is_quota_error(error):
                 raise ThermowattRateLimitError(f"{method} {endpoint} refused: {error}", daily=True)
@@ -452,7 +462,7 @@ class ThermowattClient:
         try:
             body = resp.json()
         except ValueError as err:
-            raise ThermowattApiError(f"Invalid JSON from {resp.url}") from err
+            raise ThermowattUncertainError(f"Invalid JSON from {resp.url}") from err
         return body.get("result", {}) if isinstance(body, dict) else {}
 
     def list_devices(self) -> list[dict[str, Any]]:

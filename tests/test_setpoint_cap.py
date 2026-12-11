@@ -61,6 +61,9 @@ class Coordinator:
     def deferred_state(self, serial):
         return [], None
 
+    def async_dropped_notice_clear(self):
+        pass
+
     def default_holiday_end(self):
         return datetime.date(2026, 12, 24)
 
