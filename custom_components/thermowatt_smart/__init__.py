@@ -677,8 +677,6 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
 
     def _cloud_refused_from_thread(self, err: ThermowattRateLimitError) -> None:
         """A request of a worker thread was refused by the cloud: lock like a poll does, on the event loop."""
-        if self._closing:
-            return  # unloaded meanwhile: no lock, no notice
         self.hass.loop.call_soon_threadsafe(self.async_cloud_refused, err)
 
     def _planned_requests(self) -> int:
@@ -1152,7 +1150,7 @@ class ThermowattCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         the account the same way.
         """
         if self._closing:
-            return
+            return  # unloaded meanwhile: no lock, no notice
         if err.daily and not self.rate_limited:
             _LOGGER.warning(
                 "Thermowatt daily request limit reached; checking hourly until it resets. "

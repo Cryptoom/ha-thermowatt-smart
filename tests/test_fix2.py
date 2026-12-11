@@ -142,10 +142,15 @@ def test_after_a_probe_read_at_the_hard_limit_the_next_poll_is_not_sooner_than_t
     )
     poll(coordinator)
     hard_locked(coordinator, client)
-    coordinator._next_probe = time.time() - 1
+    now = time.time()
+    kinds = [kind for _, kind in client._sent]
+    client._sent.clear()  # the old requests leave the 24 h window in about 100 s: a short lock pause
+    client._sent.extend((now - 86400 + 100 + i * 0.001, kind) for i, kind in enumerate(kinds))
+    coordinator._next_probe = now - 1
 
     poll(coordinator)
 
+    assert coordinator._hard_lock_pause() is not None and coordinator._hard_lock_pause() < 600
     assert coordinator.update_interval >= coordinator.base_interval
 
 
